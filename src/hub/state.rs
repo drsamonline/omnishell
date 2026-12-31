@@ -291,6 +291,7 @@ pub struct HubState {
     pub status: String,
     pub hits: Vec<HitRect>,
     pub hover_idx: Option<usize>,
+    pub tracking_leave: bool,
     pub hwnd: HWND,
     pub search_edit: HWND,
     pub input_a: HWND,
@@ -310,6 +311,7 @@ impl HubState {
             status: "Ready".into(),
             hits: Vec::new(),
             hover_idx: None,
+            tracking_leave: false,
             hwnd: std::ptr::null_mut(),
             search_edit: std::ptr::null_mut(),
             input_a: std::ptr::null_mut(),
@@ -324,7 +326,10 @@ impl HubState {
             return;
         }
         match self.cfg.save() {
-            Ok(()) => self.status = msg.to_string(),
+            Ok(()) => {
+                self.status = msg.to_string();
+                notify_tray_config_changed();
+            }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
     }
@@ -416,28 +421,28 @@ impl HubState {
     }
 
     pub fn apply_debloat(&mut self, kind: &str) {
-        let enable = match kind {
-            "telemetry" => {
-                self.cfg.debloat_flags.telemetry = !self.cfg.debloat_flags.telemetry;
-                self.cfg.debloat_flags.telemetry
-            }
-            "copilot" => {
-                self.cfg.debloat_flags.copilot = !self.cfg.debloat_flags.copilot;
-                self.cfg.debloat_flags.copilot
-            }
-            "ads" => {
-                self.cfg.debloat_flags.ads = !self.cfg.debloat_flags.ads;
-                self.cfg.debloat_flags.ads
-            }
+        let next = match kind {
+            "telemetry" => !self.cfg.debloat_flags.telemetry,
+            "copilot" => !self.cfg.debloat_flags.copilot,
+            "ads" => !self.cfg.debloat_flags.ads,
             _ => return,
         };
-        let res = apply_hkcu_debloat(kind, enable);
-        match res {
-            Ok(()) => self.save_cfg(&format!(
-                "Privacy '{kind}' {}",
-                if enable { "enabled" } else { "reverted" }
-            )),
-            Err(e) => self.save_cfg(&format!("Saved config (registry note: {e})")),
+        match apply_hkcu_debloat(kind, next) {
+            Ok(()) => {
+                match kind {
+                    "telemetry" => self.cfg.debloat_flags.telemetry = next,
+                    "copilot" => self.cfg.debloat_flags.copilot = next,
+                    "ads" => self.cfg.debloat_flags.ads = next,
+                    _ => {}
+                }
+                self.save_cfg(&format!(
+                    "Privacy '{kind}' {}",
+                    if next { "enabled" } else { "reverted" }
+                ));
+            }
+            Err(e) => {
+                self.status = format!("Failed to apply privacy policy '{kind}': {e}");
+            }
         }
     }
 
@@ -672,6 +677,25 @@ impl HubState {
         }
     }
 }
+
+#[cfg(windows)]
+fn notify_tray_config_changed() {
+    use omnishell_ui::to_wide;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, PostMessageW, WM_SETTINGCHANGE,
+    };
+
+    unsafe {
+        let cls = to_wide("OmniTrayCls");
+        let tray = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if !tray.is_null() {
+            PostMessageW(tray, WM_SETTINGCHANGE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn notify_tray_config_changed() {}
 
 #[cfg(windows)]
 fn apply_hkcu_debloat(kind: &str, enable: bool) -> Result<(), String> {

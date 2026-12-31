@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use omnishell_core::config::OmniConfig;
-use omnishell_ui::{empty_working_set, to_wide};
+use omnishell_core::panic::{is_test_mode, spawn_hub, trigger_panic_action};
+use omnishell_ui::{dpi_scale, empty_working_set, init_win32_app, to_wide};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, VK_F15, VK_VOLUME_MUTE,
+    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, VK_F15,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -29,12 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HWND_NOTOPMOST,
     HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_USER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -73,36 +74,47 @@ struct ShelvedWin {
     hwnd: isize,
     title: String,
     thumb: isize,
+    orig_rect: RECT,
 }
 
-static TARGET_HWND: Mutex<isize> = Mutex::new(0);
-static OVERLAY_ENABLED: Mutex<bool> = Mutex::new(true);
-static EDGEFLIP_ENABLED: Mutex<bool> = Mutex::new(false);
-static AWAKE_ENABLED: Mutex<bool> = Mutex::new(false);
-static CUR_WS: Mutex<usize> = Mutex::new(1);
-static EDGE_COOLDOWN: Mutex<u32> = Mutex::new(0);
-static ROLLED_MAP: Mutex<Option<HashMap<isize, i32>>> = Mutex::new(None);
-static ALPHA_MAP: Mutex<Option<HashMap<isize, u8>>> = Mutex::new(None);
-static WS_MAP: Mutex<Option<HashMap<isize, usize>>> = Mutex::new(None);
-static SHELVED_LIST: Mutex<Option<Vec<ShelvedWin>>> = Mutex::new(None);
-static OVERLAY_HWND: Mutex<isize> = Mutex::new(0);
-static SHELF_HWND: Mutex<isize> = Mutex::new(0);
+struct TrayState {
+    cfg: OmniConfig,
+    target_hwnd: isize,
+    overlay_enabled: bool,
+    edgeflip_enabled: bool,
+    awake_enabled: bool,
+    cur_ws: usize,
+    edge_cooldown: u32,
+    rolled_map: HashMap<isize, i32>,
+    alpha_map: HashMap<isize, u8>,
+    ws_map: HashMap<isize, usize>,
+    shelved: Vec<ShelvedWin>,
+    overlay_hwnd: isize,
+    shelf_hwnd: isize,
+}
 
-fn spawn_hub() {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let in_dir = dir.join("omnishell.exe");
-            let in_parent = dir.parent().map(|p| p.join("omnishell.exe"));
-            let target = if in_dir.exists() {
-                in_dir
-            } else if let Some(p) = in_parent.filter(|p| p.exists()) {
-                p
-            } else {
-                "omnishell.exe".into()
-            };
-            let _ = std::process::Command::new(target).spawn();
+impl TrayState {
+    fn new(cfg: OmniConfig) -> Self {
+        Self {
+            cfg,
+            target_hwnd: 0,
+            overlay_enabled: true,
+            edgeflip_enabled: false,
+            awake_enabled: false,
+            cur_ws: 1,
+            edge_cooldown: 0,
+            rolled_map: HashMap::new(),
+            alpha_map: HashMap::new(),
+            ws_map: HashMap::new(),
+            shelved: Vec::new(),
+            overlay_hwnd: 0,
+            shelf_hwnd: 0,
         }
     }
+}
+
+thread_local! {
+    static TRAY_STATE: RefCell<Option<TrayState>> = const { RefCell::new(None) };
 }
 
 fn spawn_tool_if_enabled(enabled: bool, tool_name: &str) {
@@ -157,44 +169,51 @@ unsafe fn toggle_roll(hwnd: isize) {
     if GetWindowRect(h, &mut rc) == 0 {
         return;
     }
-    let w = (rc.right - rc.left).max(120);
+    let w = (rc.right - rc.left).max(dpi_scale(h, 120));
     let cur_h = rc.bottom - rc.top;
-    let mut g = ROLLED_MAP.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    if let Some(orig) = map.remove(&hwnd) {
-        SetWindowPos(
-            h,
-            std::ptr::null_mut(),
-            0,
-            0,
-            w,
-            orig,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    } else {
-        map.insert(hwnd, cur_h);
-        SetWindowPos(
-            h,
-            std::ptr::null_mut(),
-            0,
-            0,
-            w,
-            30,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Some(orig) = st.rolled_map.remove(&hwnd) {
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    orig,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                st.rolled_map.insert(hwnd, cur_h);
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    dpi_scale(h, 30),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    });
 }
 
 unsafe fn cycle_glass(hwnd: isize) {
     let h = hwnd as HWND;
-    let mut g = ALPHA_MAP.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    let next = match map.get(&hwnd).copied().unwrap_or(255) {
-        255 => 205,
-        205 => 150,
-        _ => 255,
-    };
-    map.insert(hwnd, next);
+    let next = TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            let n = match st.alpha_map.get(&hwnd).copied().unwrap_or(255) {
+                255 => 205,
+                205 => 150,
+                _ => 255,
+            };
+            st.alpha_map.insert(hwnd, n);
+            n
+        } else {
+            255
+        }
+    });
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
     if next >= 255 {
         SetWindowLongW(
@@ -229,8 +248,13 @@ unsafe fn toggle_xray(hwnd: isize) {
 
 unsafe fn shelve_madotate(hwnd: isize) {
     let h = hwnd as HWND;
-    let sh = *SHELF_HWND.lock().unwrap() as HWND;
+    let sh = TRAY_STATE.with(|c| c.borrow().as_ref().map(|s| s.shelf_hwnd).unwrap_or(0)) as HWND;
     if sh.is_null() {
+        return;
+    }
+
+    let mut orig_rect: RECT = std::mem::zeroed();
+    if GetWindowRect(h, &mut orig_rect) == 0 {
         return;
     }
 
@@ -258,83 +282,108 @@ unsafe fn shelve_madotate(hwnd: isize) {
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
 
-    let mut g = SHELVED_LIST.lock().unwrap();
-    let vec = g.get_or_insert_with(Vec::new);
-    if !vec.iter().any(|s| s.hwnd == hwnd) {
-        vec.push(ShelvedWin {
-            hwnd,
-            title,
-            thumb: thumb_id,
-        });
-    }
-    drop(g);
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            if !st.shelved.iter().any(|s| s.hwnd == hwnd) {
+                st.shelved.push(ShelvedWin {
+                    hwnd,
+                    title,
+                    thumb: thumb_id,
+                    orig_rect,
+                });
+            }
+        }
+    });
     update_shelf_window();
 }
 
 unsafe fn update_shelf_window() {
-    let sh = *SHELF_HWND.lock().unwrap() as HWND;
+    let sh = TRAY_STATE.with(|c| c.borrow().as_ref().map(|s| s.shelf_hwnd).unwrap_or(0)) as HWND;
     if sh.is_null() {
         return;
     }
-    let mut g = SHELVED_LIST.lock().unwrap();
-    let vec = g.get_or_insert_with(Vec::new);
-    if vec.is_empty() {
-        ShowWindow(sh, SW_HIDE);
-        return;
-    }
-    let card_w = 136i32;
-    let card_h = 84i32;
-    let total_w = (vec.len() as i32 * card_w).min(1100);
-    SetWindowPos(
-        sh,
-        HWND_TOPMOST,
-        16,
-        4,
-        total_w,
-        card_h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG,
-    );
-    ShowWindow(sh, SW_SHOW);
 
-    for (i, item) in vec.iter().enumerate() {
-        if item.thumb != 0 {
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                rcDestination: RECT {
-                    left: (i as i32) * card_w + 4,
-                    top: 18,
-                    right: ((i as i32) + 1) * card_w - 4,
-                    bottom: card_h - 4,
-                },
-                rcSource: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                opacity: 245,
-                fVisible: 1,
-                fSourceClientAreaOnly: 0,
-            };
-            DwmUpdateThumbnailProperties(item.thumb, &props);
+    let card_w = dpi_scale(sh, 136);
+    let card_h = dpi_scale(sh, 84);
+    let hdr_h = dpi_scale(sh, 18);
+    let pad = dpi_scale(sh, 4);
+
+    let count = TRAY_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else {
+            return 0usize;
+        };
+        // Prune destroyed windows and unregister their DWM thumbnails
+        st.shelved.retain(|item| {
+            if IsWindow(item.hwnd as HWND) == 0 {
+                if item.thumb != 0 {
+                    let _ = DwmUnregisterThumbnail(item.thumb);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if st.shelved.is_empty() {
+            return 0usize;
         }
+        let total_w = (st.shelved.len() as i32 * card_w).min(dpi_scale(sh, 1100));
+        SetWindowPos(
+            sh,
+            HWND_TOPMOST,
+            dpi_scale(sh, 16),
+            pad,
+            total_w,
+            card_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG,
+        );
+        ShowWindow(sh, SW_SHOW);
+
+        for (i, item) in st.shelved.iter().enumerate() {
+            if item.thumb != 0 {
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                    rcDestination: RECT {
+                        left: (i as i32) * card_w + pad,
+                        top: hdr_h,
+                        right: ((i as i32) + 1) * card_w - pad,
+                        bottom: card_h - pad,
+                    },
+                    rcSource: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    opacity: 245,
+                    fVisible: 1,
+                    fSourceClientAreaOnly: 0,
+                };
+                DwmUpdateThumbnailProperties(item.thumb, &props);
+            }
+        }
+        st.shelved.len()
+    });
+
+    if count == 0 {
+        ShowWindow(sh, SW_HIDE);
+    } else {
+        InvalidateRect(sh, std::ptr::null(), 1);
     }
-    InvalidateRect(sh, std::ptr::null(), 1);
 }
 
 unsafe fn flip_workspace(delta: i32) {
-    let mut cur = CUR_WS.lock().unwrap();
-    let prev = *cur;
-    let next = (((prev as i32 - 1 + delta).rem_euclid(4)) + 1) as usize;
-    *cur = next;
-    drop(cur);
+    let (prev, next, ov, sh) = TRAY_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut().unwrap();
+        let prev = st.cur_ws;
+        let next = (((prev as i32 - 1 + delta).rem_euclid(4)) + 1) as usize;
+        st.cur_ws = next;
+        (prev, next, st.overlay_hwnd, st.shelf_hwnd)
+    });
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
+        if IsWindowVisible(hwnd) == 0 || GetWindowTextLengthW(hwnd) <= 0 {
             return 1;
         }
         let vec = &mut *(lparam as *mut Vec<isize>);
@@ -344,60 +393,24 @@ unsafe fn flip_workspace(delta: i32) {
     let mut wins = Vec::new();
     EnumWindows(Some(enum_cb), &mut wins as *mut Vec<isize> as LPARAM);
 
-    let ov = *OVERLAY_HWND.lock().unwrap();
-    let sh = *SHELF_HWND.lock().unwrap();
-    let mut g = WS_MAP.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    for h in wins {
-        if h == ov || h == sh {
-            continue;
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            for h in wins {
+                if h == ov || h == sh {
+                    continue;
+                }
+                let ws = *st.ws_map.entry(h).or_insert(prev);
+                if ws == prev {
+                    ShowWindow(h as HWND, SW_HIDE);
+                }
+            }
+            for (&h, &ws) in st.ws_map.iter() {
+                if ws == next && IsWindow(h as HWND) != 0 {
+                    ShowWindow(h as HWND, SW_SHOW);
+                }
+            }
         }
-        let ws = *map.entry(h).or_insert(prev);
-        if ws == prev {
-            ShowWindow(h as HWND, SW_HIDE);
-        }
-    }
-    for (&h, &ws) in map.iter() {
-        if ws == next {
-            ShowWindow(h as HWND, SW_SHOW);
-        }
-    }
-}
-
-unsafe fn send_mute_and_min_all(mute_audio: bool) {
-    if mute_audio {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_VOLUME_MUTE,
-                        wScan: 0,
-                        dwFlags: 0,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_VOLUME_MUTE,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-    }
-    let fg = GetForegroundWindow();
-    if !fg.is_null() {
-        ShowWindow(fg, SW_MINIMIZE);
-    }
+    });
 }
 
 unsafe extern "system" fn overlay_proc(
@@ -425,7 +438,7 @@ unsafe extern "system" fn overlay_proc(
 
             let font_name = to_wide("Segoe UI");
             let hf = CreateFontW(
-                12,
+                -dpi_scale(hwnd, 11),
                 0,
                 0,
                 0,
@@ -443,11 +456,12 @@ unsafe extern "system" fn overlay_proc(
             let old_f = SelectObject(hdc, hf as _);
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, 0x00FFEECC);
+            let cell_w = dpi_scale(hwnd, 36);
             for (i, lbl) in ["Pin", "Roll", "3D", "Glass", "XRay"].iter().enumerate() {
                 let mut cell = RECT {
-                    left: (i as i32) * 36,
+                    left: (i as i32) * cell_w,
                     top: 0,
-                    right: ((i as i32) + 1) * 36,
+                    right: ((i as i32) + 1) * cell_w,
                     bottom: rc.bottom,
                 };
                 let w = to_wide(lbl);
@@ -466,9 +480,10 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_LBUTTONDOWN => {
             let x = (lp as i16) as i32;
-            let target = *TARGET_HWND.lock().unwrap();
+            let cell_w = dpi_scale(hwnd, 36).max(1);
+            let target = TRAY_STATE.with(|c| c.borrow().as_ref().map(|s| s.target_hwnd).unwrap_or(0));
             if target != 0 {
-                match x / 36 {
+                match x / cell_w {
                     0 => toggle_pin(target),
                     1 => toggle_roll(target),
                     2 => shelve_madotate(target),
@@ -499,7 +514,7 @@ unsafe extern "system" fn shelf_proc(
             DeleteObject(bg as _);
             let font_name = to_wide("Segoe UI");
             let hf = CreateFontW(
-                12,
+                -dpi_scale(hwnd, 11),
                 0,
                 0,
                 0,
@@ -517,58 +532,69 @@ unsafe extern "system" fn shelf_proc(
             let old_f = SelectObject(hdc, hf as _);
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, 0x00FFEECC);
-            if let Some(vec) = SHELVED_LIST.lock().unwrap().as_ref() {
-                for (i, item) in vec.iter().enumerate() {
-                    let mut hdr = RECT {
-                        left: (i as i32) * 136 + 4,
-                        top: 2,
-                        right: ((i as i32) + 1) * 136 - 4,
-                        bottom: 18,
-                    };
-                    let b = CreateSolidBrush(0x00FF6C5B);
-                    FillRect(hdc, &hdr, b);
-                    DeleteObject(b as _);
-                    let w = to_wide(&item.title);
-                    DrawTextW(
-                        hdc,
-                        w.as_ptr(),
-                        (w.len() - 1) as i32,
-                        &mut hdr,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
+            let card_w = dpi_scale(hwnd, 136);
+            let pad = dpi_scale(hwnd, 4);
+            let hdr_h = dpi_scale(hwnd, 18);
+            TRAY_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    for (i, item) in st.shelved.iter().enumerate() {
+                        let mut hdr = RECT {
+                            left: (i as i32) * card_w + pad,
+                            top: 2,
+                            right: ((i as i32) + 1) * card_w - pad,
+                            bottom: hdr_h,
+                        };
+                        let b = CreateSolidBrush(0x00FF6C5B);
+                        FillRect(hdc, &hdr, b);
+                        DeleteObject(b as _);
+                        let w = to_wide(&item.title);
+                        DrawTextW(
+                            hdc,
+                            w.as_ptr(),
+                            (w.len() - 1) as i32,
+                            &mut hdr,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
                 }
-            }
+            });
             SelectObject(hdc, old_f);
             DeleteObject(hf as _);
             EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONDOWN => {
-            let idx = ((lp as i16) as i32 / 136).max(0) as usize;
-            let restored = {
-                let mut g = SHELVED_LIST.lock().unwrap();
-                let vec = g.get_or_insert_with(Vec::new);
-                if idx < vec.len() {
-                    Some(vec.remove(idx))
-                } else {
-                    None
-                }
-            };
+            let card_w = dpi_scale(hwnd, 136).max(1);
+            let idx = ((lp as i16) as i32 / card_w).max(0) as usize;
+            let restored = TRAY_STATE.with(|cell| {
+                cell.borrow_mut().as_mut().and_then(|st| {
+                    if idx < st.shelved.len() {
+                        Some(st.shelved.remove(idx))
+                    } else {
+                        None
+                    }
+                })
+            });
             if let Some(item) = restored {
                 if item.thumb != 0 {
                     let _ = DwmUnregisterThumbnail(item.thumb);
                 }
-                SetWindowPos(
-                    item.hwnd as HWND,
-                    std::ptr::null_mut(),
-                    120,
-                    80,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER,
-                );
-                ShowWindow(item.hwnd as HWND, SW_RESTORE);
-                SetForegroundWindow(item.hwnd as HWND);
+                let target = item.hwnd as HWND;
+                if IsWindow(target) != 0 {
+                    let w = (item.orig_rect.right - item.orig_rect.left).max(200);
+                    let h = (item.orig_rect.bottom - item.orig_rect.top).max(120);
+                    SetWindowPos(
+                        target,
+                        std::ptr::null_mut(),
+                        item.orig_rect.left,
+                        item.orig_rect.top,
+                        w,
+                        h,
+                        SWP_NOZORDER,
+                    );
+                    ShowWindow(target, SW_RESTORE);
+                    SetForegroundWindow(target);
+                }
                 update_shelf_window();
             }
             0
@@ -591,6 +617,12 @@ unsafe extern "system" fn tray_proc(
             } else if ev == WM_RBUTTONUP {
                 let cfg = OmniConfig::load();
                 sync_panic_widget(&cfg);
+                TRAY_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.cfg = cfg.clone();
+                    }
+                });
+
                 let hmenu = CreatePopupMenu();
                 let add = |id: usize, txt: &str| {
                     let w = to_wide(txt);
@@ -653,12 +685,24 @@ unsafe extern "system" fn tray_proc(
         WM_SETTINGCHANGE => {
             let cfg = OmniConfig::load();
             sync_panic_widget(&cfg);
+            TRAY_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.cfg = cfg;
+                }
+            });
             0
         }
         WM_HOTKEY => {
-            let cfg = OmniConfig::load();
+            let cfg = TRAY_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|s| s.cfg.clone())
+                    .unwrap_or_else(OmniConfig::load)
+            });
             match wp as i32 {
-                HK_PANIC => send_mute_and_min_all(cfg.panic_mute_audio),
+                HK_PANIC => {
+                    let _ = trigger_panic_action(&cfg, hwnd as isize);
+                }
                 HK_PIN => {
                     let fg = GetForegroundWindow();
                     if !fg.is_null() {
@@ -680,7 +724,12 @@ unsafe extern "system" fn tray_proc(
             0
         }
         WM_COMMAND => {
-            let cfg = OmniConfig::load();
+            let cfg = TRAY_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|s| s.cfg.clone())
+                    .unwrap_or_else(OmniConfig::load)
+            });
             match wp & 0xFFFF {
                 ID_OPEN => spawn_hub(),
                 ID_LAUNCHER => spawn_tool_if_enabled(cfg.features.launcher, "omnishell-launcher"),
@@ -693,30 +742,44 @@ unsafe extern "system" fn tray_proc(
                 ID_CAPTURE => spawn_tool_if_enabled(cfg.features.capture, "omnishell-capture"),
                 ID_AUDIO => spawn_tool_if_enabled(cfg.features.audio, "omnishell-audio"),
                 ID_OVERLAY => {
-                    let mut en = OVERLAY_ENABLED.lock().unwrap();
-                    *en = !*en;
-                    if !*en {
-                        let ov = *OVERLAY_HWND.lock().unwrap() as HWND;
-                        if !ov.is_null() {
-                            ShowWindow(ov, SW_HIDE);
+                    let ov = TRAY_STATE.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let st = borrow.as_mut().unwrap();
+                        st.overlay_enabled = !st.overlay_enabled;
+                        if !st.overlay_enabled {
+                            st.overlay_hwnd
+                        } else {
+                            0
                         }
+                    }) as HWND;
+                    if !ov.is_null() {
+                        ShowWindow(ov, SW_HIDE);
                     }
                 }
                 ID_EDGEFLIP => {
-                    let mut ef = EDGEFLIP_ENABLED.lock().unwrap();
-                    *ef = !*ef;
+                    TRAY_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.edgeflip_enabled = !st.edgeflip_enabled;
+                        }
+                    });
                 }
                 ID_AWAKE => {
-                    let mut aw = AWAKE_ENABLED.lock().unwrap();
-                    *aw = !*aw;
-                    let flags = if *aw {
+                    let aw = TRAY_STATE.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let st = borrow.as_mut().unwrap();
+                        st.awake_enabled = !st.awake_enabled;
+                        st.awake_enabled
+                    });
+                    let flags = if aw {
                         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
                     } else {
                         ES_CONTINUOUS
                     };
                     SetThreadExecutionState(flags);
                 }
-                ID_PANIC => send_mute_and_min_all(cfg.panic_mute_audio),
+                ID_PANIC => {
+                    let _ = trigger_panic_action(&cfg, hwnd as isize);
+                }
                 ID_EXIT => {
                     DestroyWindow(hwnd);
                 }
@@ -726,9 +789,17 @@ unsafe extern "system" fn tray_proc(
         }
         WM_TIMER => {
             if wp == TIMER_TRACK {
-                let ov = *OVERLAY_HWND.lock().unwrap() as HWND;
-                let sh = *SHELF_HWND.lock().unwrap() as HWND;
-                if *OVERLAY_ENABLED.lock().unwrap() && !ov.is_null() {
+                let (ov_enabled, ov, sh, edge_enabled) = TRAY_STATE.with(|cell| {
+                    let b = cell.borrow();
+                    let st = b.as_ref().unwrap();
+                    (
+                        st.overlay_enabled,
+                        st.overlay_hwnd as HWND,
+                        st.shelf_hwnd as HWND,
+                        st.edgeflip_enabled,
+                    )
+                });
+                if ov_enabled && !ov.is_null() {
                     let fg = GetForegroundWindow();
                     if !fg.is_null()
                         && fg != ov
@@ -738,15 +809,24 @@ unsafe extern "system" fn tray_proc(
                         && IsIconic(fg) == 0
                     {
                         let mut rc: RECT = std::mem::zeroed();
-                        if GetWindowRect(fg, &mut rc) != 0 && (rc.right - rc.left) > 380 {
-                            *TARGET_HWND.lock().unwrap() = fg as isize;
+                        let min_w = dpi_scale(fg, 380);
+                        if GetWindowRect(fg, &mut rc) != 0 && (rc.right - rc.left) > min_w {
+                            TRAY_STATE.with(|cell| {
+                                if let Some(st) = cell.borrow_mut().as_mut() {
+                                    st.target_hwnd = fg as isize;
+                                }
+                            });
+                            let ov_w = dpi_scale(fg, 180);
+                            let ov_h = dpi_scale(fg, 22);
+                            let off_x = dpi_scale(fg, 330);
+                            let off_y = dpi_scale(fg, 5);
                             SetWindowPos(
                                 ov,
                                 HWND_TOPMOST,
-                                rc.right - 330,
-                                rc.top + 5,
-                                180,
-                                22,
+                                rc.right - off_x,
+                                rc.top + off_y,
+                                ov_w,
+                                ov_h,
                                 SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG,
                             );
                         } else {
@@ -754,25 +834,40 @@ unsafe extern "system" fn tray_proc(
                         }
                     }
                 }
-                if *EDGEFLIP_ENABLED.lock().unwrap() {
-                    let mut cd = EDGE_COOLDOWN.lock().unwrap();
-                    if *cd > 0 {
-                        *cd -= 1;
-                    } else {
-                        let mut pt = POINT { x: 0, y: 0 };
-                        GetCursorPos(&mut pt);
-                        let sw = GetSystemMetrics(SM_CXSCREEN);
-                        if pt.x <= 1 {
-                            flip_workspace(-1);
-                            *cd = 6;
-                        } else if pt.x >= sw - 2 {
-                            flip_workspace(1);
-                            *cd = 6;
+                if edge_enabled {
+                    let flip_dir = TRAY_STATE.with(|cell| {
+                        let mut b = cell.borrow_mut();
+                        let st = b.as_mut().unwrap();
+                        if st.edge_cooldown > 0 {
+                            st.edge_cooldown -= 1;
+                            0
+                        } else {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            GetCursorPos(&mut pt);
+                            let sw = GetSystemMetrics(SM_CXSCREEN);
+                            if pt.x <= 1 {
+                                st.edge_cooldown = 6;
+                                -1
+                            } else if pt.x >= sw - 2 {
+                                st.edge_cooldown = 6;
+                                1
+                            } else {
+                                0
+                            }
                         }
+                    });
+                    if flip_dir != 0 {
+                        flip_workspace(flip_dir);
                     }
                 }
             } else if wp == TIMER_TRIM {
-                if *AWAKE_ENABLED.lock().unwrap() {
+                let awake = TRAY_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .map(|s| s.awake_enabled)
+                        .unwrap_or(false)
+                });
+                if awake {
                     let inp = INPUT {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
@@ -787,8 +882,6 @@ unsafe extern "system" fn tray_proc(
                     };
                     SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
                 }
-                let cfg = OmniConfig::load();
-                sync_panic_widget(&cfg);
                 empty_working_set();
             }
             0
@@ -802,8 +895,9 @@ unsafe extern "system" fn tray_proc(
 }
 
 fn main() {
+    init_win32_app();
     let cfg = OmniConfig::load();
-    if std::env::var("OMNISHELL_TEST_MODE").as_deref() == Ok("1") {
+    if is_test_mode() {
         let _ = OmniConfig::tools_exe_path("omnishell-panic");
         let _ = cfg.features.panic_widget;
         return;
@@ -872,8 +966,8 @@ fn main() {
             WS_POPUP,
             0,
             0,
-            180,
-            22,
+            dpi_scale(hwnd, 180),
+            dpi_scale(hwnd, 22),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -884,18 +978,22 @@ fn main() {
             cls_sh.as_ptr(),
             cls_sh.as_ptr(),
             WS_POPUP,
-            16,
-            4,
-            140,
-            84,
+            dpi_scale(hwnd, 16),
+            dpi_scale(hwnd, 4),
+            dpi_scale(hwnd, 140),
+            dpi_scale(hwnd, 84),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
             std::ptr::null(),
         );
 
-        *OVERLAY_HWND.lock().unwrap() = ov as isize;
-        *SHELF_HWND.lock().unwrap() = sh as isize;
+        let mut st = TrayState::new(cfg.clone());
+        st.overlay_hwnd = ov as isize;
+        st.shelf_hwnd = sh as isize;
+        TRAY_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(st);
+        });
 
         RegisterHotKey(hwnd, HK_PANIC, MOD_CONTROL | MOD_ALT, 0x50);
         RegisterHotKey(hwnd, HK_PIN, MOD_CONTROL | MOD_ALT, 0x54);

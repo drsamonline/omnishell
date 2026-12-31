@@ -135,8 +135,7 @@ fn run_cli(args: &[String]) -> bool {
         }
         "panic" => {
             let cfg = OmniConfig::load();
-            win32::audio::set_mute(cfg.panic_mute_audio);
-            let n = win32::window_mgr::minimize_all();
+            let n = omnishell_core::panic::trigger_panic_action(&cfg, 0);
             println!("Panic executed (minimized {n})");
             true
         }

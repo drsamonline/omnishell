@@ -1,35 +1,37 @@
+pub mod pages;
 pub mod render;
 pub mod state;
 
-use crate::hub::render::paint_hub;
+use crate::hub::render::{layout_inputs, paint_hub};
 use crate::hub::state::{HubPage, HubState};
+use omnishell_core::panic::is_test_mode;
 use omnishell_ui::{dpi_scale, empty_working_set, get_theme, init_win32_app, to_wide};
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetTextColor,
-    CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowTextW, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetWindowTextW, TranslateMessage, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, IDC_ARROW, MSG,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW,
+    TranslateMessage, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, IDC_ARROW, MSG, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 const IDC_SEARCH_EDIT: usize = 2001;
 const IDC_INPUT_A: usize = 2002;
 const IDC_INPUT_B: usize = 2003;
 const IDC_INPUT_C: usize = 2004;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 thread_local! {
     static HUB_STATE: RefCell<Option<HubState>> = const { RefCell::new(None) };
@@ -62,6 +64,13 @@ unsafe extern "system" fn hub_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SIZE => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            HUB_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    layout_inputs(st, rc);
+                }
+            });
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
@@ -93,6 +102,8 @@ unsafe extern "system" fn hub_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) as i16) as i32;
             let step = dpi_scale(hwnd, 48);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
             HUB_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     let prev = st.scroll_y;
@@ -102,6 +113,7 @@ unsafe extern "system" fn hub_proc(
                         st.scroll_y = (st.scroll_y + step).min(st.max_scroll);
                     }
                     if st.scroll_y != prev {
+                        layout_inputs(st, rc);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -113,11 +125,42 @@ unsafe extern "system" fn hub_proc(
                 x: (lp as i16) as i32,
                 y: ((lp >> 16) as i16) as i32,
             };
-            let changed = HUB_STATE.with(|cell| {
+            let (changed, need_track) = HUB_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
+                    let mut track = false;
+                    if !st.tracking_leave {
+                        st.tracking_leave = true;
+                        track = true;
+                    }
                     let new_hover = st.hits.iter().rposition(|h| pt_in_rect(&h.rect, pt));
                     if new_hover != st.hover_idx {
                         st.hover_idx = new_hover;
+                        return (true, track);
+                    }
+                    return (false, track);
+                }
+                (false, false)
+            });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let changed = HUB_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.tracking_leave = false;
+                    if st.hover_idx.is_some() {
+                        st.hover_idx = None;
                         return true;
                     }
                 }
@@ -143,16 +186,24 @@ unsafe extern "system" fn hub_proc(
                         .map(|h| h.target.clone());
                     (st.input_a, st.input_b, st.input_c, target)
                 } else {
-                    (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), None)
+                    (
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        None,
+                    )
                 }
             });
             if let Some(target) = hit {
                 let a = read_edit_text(a_hwnd);
                 let b = read_edit_text(b_hwnd);
                 let c = read_edit_text(c_hwnd);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
                 HUB_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.handle_hit(target, &a, &b, &c);
+                        layout_inputs(st, rc);
                     }
                 });
                 SetFocus(hwnd);
@@ -165,10 +216,13 @@ unsafe extern "system" fn hub_proc(
             let code = ((wp >> 16) & 0xFFFF) as u32;
             if id == IDC_SEARCH_EDIT && code == EN_CHANGE {
                 let q = read_edit_text(lp as HWND);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
                 HUB_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.search = q;
                         st.scroll_y = 0;
+                        layout_inputs(st, rc);
                     }
                 });
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -239,7 +293,7 @@ unsafe extern "system" fn hub_proc(
 pub fn run_hub(initial_page: HubPage) {
     init_win32_app();
     let state = HubState::new(initial_page);
-    if std::env::var("OMNISHELL_TEST_MODE").as_deref() == Ok("1") {
+    if is_test_mode() {
         let _ = get_theme(&state.cfg.theme_id);
         let _ = state.page.title();
         return;
@@ -325,6 +379,8 @@ pub fn run_hub(initial_page: HubPage) {
         let input_b = make_edit(IDC_INPUT_B, false);
         let input_c = make_edit(IDC_INPUT_C, false);
 
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
         HUB_STATE.with(|cell| {
             let mut st = state;
             st.hwnd = hwnd;
@@ -332,6 +388,7 @@ pub fn run_hub(initial_page: HubPage) {
             st.input_a = input_a;
             st.input_b = input_b;
             st.input_c = input_c;
+            layout_inputs(&st, rc);
             *cell.borrow_mut() = Some(st);
         });
 

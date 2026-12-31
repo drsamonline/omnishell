@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use omnishell_core::config::OmniConfig;
+use omnishell_core::panic::{is_test_mode, spawn_hub, trigger_panic_action};
 use omnishell_ui::{
     clamp_to_monitor, dpi_scale, draw_icon_glyph, empty_working_set, get_theme, init_win32_app,
     to_wide, IconKind,
@@ -9,26 +10,25 @@ use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    FW_BOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SendInput, SetCapture, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VK_VOLUME_MUTE,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EnumWindows, GetClientRect, GetCursorPos, GetWindowRect,
-    GetWindowTextLengthW, IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    GetMessageW, HWND_TOPMOST, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, TPM_LEFTALIGN, TPM_TOPALIGN,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, LoadCursorW,
+    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos,
+    TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDC_HAND, MB_ICONERROR, MB_OK, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const IDM_TRIGGER: usize = 101;
@@ -42,6 +42,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 struct PanicState {
     cfg: OmniConfig,
     hovered: bool,
+    tracking_leave: bool,
     dragging: bool,
     moved: bool,
     drag_start_cursor: POINT,
@@ -52,68 +53,54 @@ thread_local! {
     static STATE: RefCell<Option<PanicState>> = const { RefCell::new(None) };
 }
 
-fn trigger_panic_action(cfg: &OmniConfig, self_hwnd: HWND) {
-    unsafe {
-        if cfg.panic_mute_audio {
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VK_VOLUME_MUTE,
-                            wScan: 0,
-                            dwFlags: 0,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VK_VOLUME_MUTE,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-        }
+/// Snap a rectangle to monitor work-area edges within `snap_px` and clamp inside `rcWork`.
+unsafe fn snap_and_clamp(hwnd: HWND, rect: RECT) -> RECT {
+    let clamped = clamp_to_monitor(rect);
+    let hmon = MonitorFromRect(&clamped, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_null() {
+        return clamped;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: std::mem::zeroed(),
+        rcWork: std::mem::zeroed(),
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(hmon, &mut mi) == 0 {
+        return clamped;
+    }
+    let work = mi.rcWork;
+    let snap = dpi_scale(hwnd, 16);
+    let w = clamped.right - clamped.left;
+    let h = clamped.bottom - clamped.top;
+    let mut left = clamped.left;
+    let mut top = clamped.top;
 
-        unsafe extern "system" fn min_enum_cb(hwnd: HWND, self_ptr: LPARAM) -> i32 {
-            if hwnd as isize == self_ptr {
-                return 1;
-            }
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            if GetWindowTextLengthW(hwnd) <= 0 {
-                return 1;
-            }
-            ShowWindow(hwnd, SW_MINIMIZE);
-            1
-        }
-        EnumWindows(Some(min_enum_cb), self_hwnd as isize);
+    if (left - work.left).abs() <= snap {
+        left = work.left;
+    } else if (work.right - (left + w)).abs() <= snap {
+        left = work.right - w;
+    }
+    if (top - work.top).abs() <= snap {
+        top = work.top;
+    } else if (work.bottom - (top + h)).abs() <= snap {
+        top = work.bottom - h;
+    }
+
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
     }
 }
 
-fn open_hub() {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let in_dir = dir.join("omnishell.exe");
-            let in_parent = dir.parent().map(|p| p.join("omnishell.exe"));
-            let target = if in_dir.exists() {
-                in_dir
-            } else if let Some(p) = in_parent.filter(|p| p.exists()) {
-                p
-            } else {
-                "omnishell.exe".into()
-            };
-            let _ = std::process::Command::new(target).spawn();
+fn save_or_report(hwnd: HWND, cfg: &OmniConfig) {
+    if let Err(err) = cfg.save() {
+        let msg = to_wide(&format!("Failed to save Panic Widget config:\n{err}"));
+        let title = to_wide("OmniShell Panic");
+        unsafe {
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
         }
     }
 }
@@ -227,11 +214,16 @@ unsafe extern "system" fn panic_proc(
         }
         WM_MOUSEMOVE => {
             let mut need_paint = false;
+            let mut need_track = false;
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     if !st.hovered {
                         st.hovered = true;
                         need_paint = true;
+                    }
+                    if !st.tracking_leave {
+                        st.tracking_leave = true;
+                        need_track = true;
                     }
                     if st.dragging {
                         let mut pt = POINT { x: 0, y: 0 };
@@ -252,12 +244,12 @@ unsafe extern "system" fn panic_proc(
                                 right: st.drag_start_win.x + dx + w,
                                 bottom: st.drag_start_win.y + dy + h,
                             };
-                            let clamped = clamp_to_monitor(target);
+                            let snapped = snap_and_clamp(hwnd, target);
                             SetWindowPos(
                                 hwnd,
                                 HWND_TOPMOST,
-                                clamped.left,
-                                clamped.top,
+                                snapped.left,
+                                snapped.top,
                                 0,
                                 0,
                                 SWP_NOSIZE | SWP_NOACTIVATE,
@@ -266,6 +258,15 @@ unsafe extern "system" fn panic_proc(
                     }
                 }
             });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
             if need_paint {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -275,6 +276,7 @@ unsafe extern "system" fn panic_proc(
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.hovered = false;
+                    st.tracking_leave = false;
                 }
             });
             InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -284,6 +286,7 @@ unsafe extern "system" fn panic_proc(
             ReleaseCapture();
             let mut do_panic = false;
             let mut cfg_copy: Option<OmniConfig> = None;
+            let mut save_cfg: Option<OmniConfig> = None;
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     let was_dragging = st.dragging;
@@ -293,27 +296,30 @@ unsafe extern "system" fn panic_proc(
                     if was_dragging && was_moved {
                         let mut wrc: RECT = std::mem::zeroed();
                         GetWindowRect(hwnd, &mut wrc);
-                        let clamped = clamp_to_monitor(wrc);
+                        let snapped = snap_and_clamp(hwnd, wrc);
                         SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
-                            clamped.left,
-                            clamped.top,
+                            snapped.left,
+                            snapped.top,
                             0,
                             0,
                             SWP_NOSIZE | SWP_NOACTIVATE,
                         );
-                        st.cfg.panic_pos = Some((clamped.left, clamped.top));
-                        let _ = st.cfg.save();
+                        st.cfg.panic_pos = Some((snapped.left, snapped.top));
+                        save_cfg = Some(st.cfg.clone());
                     } else if was_dragging {
                         do_panic = true;
                         cfg_copy = Some(st.cfg.clone());
                     }
                 }
             });
+            if let Some(cfg) = save_cfg {
+                save_or_report(hwnd, &cfg);
+            }
             if do_panic {
                 if let Some(cfg) = cfg_copy {
-                    trigger_panic_action(&cfg, hwnd);
+                    trigger_panic_action(&cfg, hwnd as isize);
                 }
             }
             0
@@ -361,25 +367,35 @@ unsafe extern "system" fn panic_proc(
                 IDM_TRIGGER => {
                     let cfg = STATE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
                     if let Some(c) = cfg {
-                        trigger_panic_action(&c, hwnd);
+                        trigger_panic_action(&c, hwnd as isize);
                     }
                 }
                 IDM_TOGGLE_MUTE => {
-                    STATE.with(|c| {
+                    let save_cfg = STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
                             st.cfg.panic_mute_audio = !st.cfg.panic_mute_audio;
-                            let _ = st.cfg.save();
+                            Some(st.cfg.clone())
+                        } else {
+                            None
                         }
                     });
+                    if let Some(cfg) = save_cfg {
+                        save_or_report(hwnd, &cfg);
+                    }
                 }
-                IDM_OPEN_HUB => open_hub(),
+                IDM_OPEN_HUB => spawn_hub(),
                 IDM_HIDE_WIDGET => {
-                    STATE.with(|c| {
+                    let save_cfg = STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
                             st.cfg.features.panic_widget = false;
-                            let _ = st.cfg.save();
+                            Some(st.cfg.clone())
+                        } else {
+                            None
                         }
                     });
+                    if let Some(cfg) = save_cfg {
+                        save_or_report(hwnd, &cfg);
+                    }
                     DestroyWindow(hwnd);
                 }
                 IDM_CLOSE => {
@@ -406,7 +422,7 @@ unsafe extern "system" fn panic_proc(
 fn main() {
     init_win32_app();
     let cfg = OmniConfig::load();
-    if std::env::var("OMNISHELL_TEST_MODE").as_deref() == Ok("1") {
+    if is_test_mode() {
         let _ = cfg.theme_id.as_str();
         return;
     }
@@ -448,12 +464,15 @@ fn main() {
         );
 
         let final_rc = if cfg.panic_pos.is_some() {
-            clamp_to_monitor(RECT {
-                left: init_x,
-                top: init_y,
-                right: init_x + w,
-                bottom: init_y + h,
-            })
+            snap_and_clamp(
+                hwnd,
+                RECT {
+                    left: init_x,
+                    top: init_y,
+                    right: init_x + w,
+                    bottom: init_y + h,
+                },
+            )
         } else {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -495,6 +514,7 @@ fn main() {
             *cell.borrow_mut() = Some(PanicState {
                 cfg,
                 hovered: false,
+                tracking_leave: false,
                 dragging: false,
                 moved: false,
                 drag_start_cursor: POINT { x: 0, y: 0 },
