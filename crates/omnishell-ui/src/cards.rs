@@ -1,3 +1,4 @@
+use crate::icons::{draw_icon_glyph, IconKind};
 use crate::theme::ThemePalette;
 use crate::window::to_wide;
 
@@ -143,5 +144,40 @@ pub fn draw_toggle_pill(hdc: HDC, rect: RECT, on: bool, palette: &ThemePalette) 
         SelectObject(hdc, op2);
         DeleteObject(knob_brush);
         DeleteObject(knob_pen);
+    }
+}
+
+/// Draw a toolbar/header icon button with hover & active states.
+#[cfg(windows)]
+pub fn draw_icon_btn(
+    hdc: HDC,
+    rect: RECT,
+    kind: IconKind,
+    hovered: bool,
+    active: bool,
+    palette: &ThemePalette,
+) {
+    unsafe {
+        let radius = if palette.id == "win98" || palette.id == "terminal" { 3 } else { 8 };
+        let fill = if active {
+            palette.accent
+        } else if hovered {
+            palette.hover
+        } else {
+            palette.panel
+        };
+        let border = if active || hovered { palette.accent2 } else { palette.border };
+        let bg_brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let ob = SelectObject(hdc, bg_brush);
+        let op = SelectObject(hdc, pen);
+        RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(bg_brush);
+        DeleteObject(pen);
+
+        let fg = if active { crate::theme::rgb(255, 255, 255) } else { palette.text };
+        draw_icon_glyph(hdc, rect, kind, fg);
     }
 }
