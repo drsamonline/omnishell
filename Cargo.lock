@@ -1510,6 +1510,7 @@ dependencies = [
  "egui",
  "image",
  "omnishell-core",
+ "omnishell-ui",
  "serde",
  "serde_json",
  "sha2",
@@ -1530,6 +1531,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnishell-panic"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "omnishell-search"
 version = "0.3.0"
 dependencies = [
@@ -1540,6 +1550,8 @@ dependencies = [
 name = "omnishell-tray"
 version = "0.3.0"
 dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
  "windows-sys 0.59.0",
 ]
 

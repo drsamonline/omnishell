@@ -5,6 +5,8 @@ edition = "2021"
 description = "Ultra-micro pure-Win32 OmniShell Tray, DWM Madotate Shelf, EdgeFlip & Titlebar Overlay"
 
 [dependencies]
+omnishell-core = { path = "../omnishell-core" }
+omnishell-ui = { path = "../omnishell-ui" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
