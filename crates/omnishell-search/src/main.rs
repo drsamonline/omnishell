@@ -53,8 +53,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ES_AUTOHSCROLL, GWLP_WNDPROC,
     HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SW_SHOW, WM_APP, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW,
@@ -364,7 +364,7 @@ unsafe extern "system" fn edit_sub_proc(
     if msg == WM_KEYDOWN {
         let vk = wp as u16;
         if vk == VK_ESCAPE {
-            PostQuitMessage(0);
+            DestroyWindow(GetParent(hwnd));
             return 0;
         }
         if vk == VK_DOWN {
@@ -398,7 +398,7 @@ unsafe extern "system" fn edit_sub_proc(
             });
             if let Some(path) = chosen {
                 open_search_hit(&path, reveal);
-                PostQuitMessage(0);
+                DestroyWindow(GetParent(hwnd));
             }
             return 0;
         }
@@ -830,7 +830,7 @@ unsafe extern "system" fn main_proc(
             });
             if let Some(path) = chosen {
                 open_search_hit(&path, false);
-                PostQuitMessage(0);
+                DestroyWindow(hwnd);
             }
             0
         }
@@ -897,15 +897,6 @@ fn run_gui() {
         GetMonitorInfoW(hmon, &mut mi);
         let work = mi.rcWork;
 
-        let w = dpi_scale(ptr::null_mut(), 632);
-        let h = dpi_scale(ptr::null_mut(), 420);
-        let init_rc = clamp_to_monitor(RECT {
-            left: work.left + ((work.right - work.left) - w) / 2,
-            top: work.top + ((work.bottom - work.top) - h) / 4,
-            right: work.left + ((work.right - work.left) - w) / 2 + w,
-            bottom: work.top + ((work.bottom - work.top) - h) / 4 + h,
-        });
-
         UI_STATE.with(|cell| {
             *cell.borrow_mut() = Some(SearchUiState {
                 cfg: cfg.clone(),
@@ -930,15 +921,38 @@ fn run_gui() {
             cls.as_ptr(),
             to_wide("OmniShell Search").as_ptr(),
             WS_POPUP,
-            init_rc.left,
-            init_rc.top,
-            init_rc.right - init_rc.left,
-            init_rc.bottom - init_rc.top,
+            work.left + 16,
+            work.top + 16,
+            100,
+            100,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
             ptr::null(),
         );
+
+        let w = dpi_scale(hwnd, 632);
+        let h = dpi_scale(hwnd, 420);
+        let init_rc = clamp_to_monitor(RECT {
+            left: work.left + ((work.right - work.left) - w) / 2,
+            top: work.top + ((work.bottom - work.top) - h) / 4,
+            right: work.left + ((work.right - work.left) - w) / 2 + w,
+            bottom: work.top + ((work.bottom - work.top) - h) / 4 + h,
+        });
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            init_rc.left,
+            init_rc.top,
+            init_rc.right - init_rc.left,
+            init_rc.bottom - init_rc.top,
+            SWP_NOACTIVATE,
+        );
+        let ed_pos = UI_STATE.with(|c| c.borrow().as_ref().map_or(0, |s| s.edit_hwnd)) as HWND;
+        if !ed_pos.is_null() {
+            let s = |px: i32| dpi_scale(hwnd, px);
+            MoveWindow(ed_pos, s(48), s(18), s(560), s(26), 0);
+        }
 
         let corner_pref: u32 = 2; // DWMWCP_ROUND on Win11
         let _ = DwmSetWindowAttribute(
@@ -1019,7 +1033,6 @@ fn run_gui() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = DestroyWindow;
     }
 }
 

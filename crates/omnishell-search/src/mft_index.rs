@@ -948,10 +948,7 @@ mod win_io {
             | USN_REASON_FILE_DELETE
             | USN_REASON_RENAME_NEW_NAME;
         let mut buf = vec![0u8; 64 << 10];
-        let (jid, mut usn) = {
-            let g = shared.read().unwrap();
-            (g.jid, g.usn)
-        };
+        let (jid, mut usn) = shared.read().map(|g| (g.jid, g.usn)).map_err(|_| 0u32)?;
         let mut last_save = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
@@ -1114,8 +1111,8 @@ mod win_io {
         let _ = save_snapshot_for_drive(drive, &idx, 0, 0);
     }
 
-    fn journal_snapshot_valid(jid: u64, usn: i64, j: &USN_JOURNAL_DATA_V0) -> bool {
-        jid != 0 && jid == j.UsnJournalID && usn <= j.NextUsn && (usn >= j.FirstUsn || usn > 0)
+    pub fn journal_snapshot_valid(jid: u64, usn: i64, j: &USN_JOURNAL_DATA_V0) -> bool {
+        jid != 0 && jid == j.UsnJournalID && usn <= j.NextUsn && usn >= j.FirstUsn
     }
 
     /// Background drive maintainer: loads snapshot immediately, tries NTFS MFT + USN journal,
@@ -1193,8 +1190,23 @@ mod win_io {
                                 }
                             }
                             let t0 = Instant::now();
-                            let _ = tail_usn_journal(drive, h, &shared, &stop);
+                            let tail_res = tail_usn_journal(drive, h, &shared, &stop);
                             unsafe { CloseHandle(h) };
+                            if let Err(err) = tail_res {
+                                // ERROR_JOURNAL_ENTRY_DELETED (1181) / ERROR_JOURNAL_NOT_ACTIVE (1179)
+                                if err == 1181 || err == 1179 {
+                                    if let Ok(mut g) = shared.write() {
+                                        g.jid = 0;
+                                        g.usn = 0;
+                                        g.saved_usn = None;
+                                        g.index = VolumeIndex::new(drive);
+                                        g.indexing = true;
+                                    }
+                                    if let Some(p) = snapshot_path(drive) {
+                                        let _ = fs::remove_file(p);
+                                    }
+                                }
+                            }
                             if t0.elapsed() >= Duration::from_secs(60) {
                                 backoff = 5;
                             }
@@ -1209,12 +1221,6 @@ mod win_io {
                 Err(_) => {
                     // ERROR_ACCESS_DENIED (5) or unprivileged: seamless non-blocking fallback walk
                     walk_drive_fallback(drive, is_ntfs, &shared, &stop);
-                    for _ in 0..300 {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
                     return;
                 }
             }
@@ -1448,5 +1454,25 @@ mod tests {
         drop(f);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_journal_snapshot_valid_requires_first_usn() {
+        use windows_sys::Win32::System::Ioctl::USN_JOURNAL_DATA_V0;
+        let j = USN_JOURNAL_DATA_V0 {
+            UsnJournalID: 42,
+            FirstUsn: 1000,
+            NextUsn: 5000,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert!(journal_snapshot_valid(42, 1000, &j));
+        assert!(journal_snapshot_valid(42, 3000, &j));
+        assert!(journal_snapshot_valid(42, 5000, &j));
+        assert!(!journal_snapshot_valid(42, 500, &j));
+        assert!(!journal_snapshot_valid(42, 0, &j));
+        assert!(!journal_snapshot_valid(42, 5001, &j));
+        assert!(!journal_snapshot_valid(99, 3000, &j));
+        assert!(!journal_snapshot_valid(0, 3000, &j));
     }
 }

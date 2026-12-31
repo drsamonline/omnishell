@@ -26,7 +26,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GlobalFree, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
@@ -54,7 +56,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetParent,
-    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, PostMessageW,
+    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, ES_AUTOHSCROLL, GWLP_WNDPROC, HWND_TOPMOST,
     IDC_ARROW, MSG, SWP_NOACTIVATE, SW_MINIMIZE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
@@ -112,7 +114,11 @@ fn copy_to_clipboard(text: &str) {
             if !dst.is_null() {
                 ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT_ID, hmem);
+                if SetClipboardData(CF_UNICODETEXT_ID, hmem).is_null() {
+                    GlobalFree(hmem);
+                }
+            } else {
+                GlobalFree(hmem);
             }
         }
         CloseClipboard();
@@ -906,15 +912,6 @@ fn main() {
         GetMonitorInfoW(hmon, &mut mi);
         let work = mi.rcWork;
 
-        let w = dpi_scale(ptr::null_mut(), 652);
-        let h = dpi_scale(ptr::null_mut(), 436);
-        let init_rc = clamp_to_monitor(RECT {
-            left: work.left + ((work.right - work.left) - w) / 2,
-            top: work.top + ((work.bottom - work.top) - h) / 4,
-            right: work.left + ((work.right - work.left) - w) / 2 + w,
-            bottom: work.top + ((work.bottom - work.top) - h) / 4 + h,
-        });
-
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(LauncherState {
                 cfg: cfg.clone(),
@@ -942,15 +939,38 @@ fn main() {
             cls_w.as_ptr(),
             to_wide("OmniShell Launcher").as_ptr(),
             WS_POPUP,
-            init_rc.left,
-            init_rc.top,
-            init_rc.right - init_rc.left,
-            init_rc.bottom - init_rc.top,
+            work.left + 16,
+            work.top + 16,
+            100,
+            100,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
             ptr::null(),
         );
+
+        let w = dpi_scale(hwnd, 652);
+        let h = dpi_scale(hwnd, 436);
+        let init_rc = clamp_to_monitor(RECT {
+            left: work.left + ((work.right - work.left) - w) / 2,
+            top: work.top + ((work.bottom - work.top) - h) / 4,
+            right: work.left + ((work.right - work.left) - w) / 2 + w,
+            bottom: work.top + ((work.bottom - work.top) - h) / 4 + h,
+        });
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            init_rc.left,
+            init_rc.top,
+            init_rc.right - init_rc.left,
+            init_rc.bottom - init_rc.top,
+            SWP_NOACTIVATE,
+        );
+        let ed_pos = STATE.with(|c| c.borrow().as_ref().map_or(0, |s| s.edit_hwnd)) as HWND;
+        if !ed_pos.is_null() {
+            let s = |px: i32| dpi_scale(hwnd, px);
+            MoveWindow(ed_pos, s(52), s(21), s(572), s(28), 0);
+        }
 
         let corner_pref: u32 = 2; // DWMWCP_ROUND on Win11
         let _ = DwmSetWindowAttribute(
