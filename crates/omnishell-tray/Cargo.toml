@@ -1,0 +1,20 @@
+[package]
+name = "omnishell-tray"
+version = "0.3.0"
+edition = "2021"
+description = "Ultra-micro pure-Win32 OmniShell Tray, DWM Madotate Shelf, EdgeFlip & Titlebar Overlay"
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,11 @@
+pub mod app;
+pub mod radial;
+pub mod tab_display;
+pub mod tab_files;
+pub mod tab_home;
+pub mod tab_launcher;
+pub mod tab_media;
+pub mod tab_settings;
+pub mod tab_system;
+pub mod tab_windows;
+pub mod widgets;
