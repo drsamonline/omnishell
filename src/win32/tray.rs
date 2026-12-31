@@ -91,7 +91,7 @@ pub fn run_tray_worker() {
                 match wparam as i32 {
                     HK_PANIC => {
                         let cfg = OmniConfig::load();
-                        if cfg.features.panic {
+                        if cfg.features.panic_widget {
                             audio::set_mute(cfg.panic_mute_audio);
                             window_mgr::minimize_all();
                         }

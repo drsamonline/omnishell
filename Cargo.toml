@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/omnishell-tray", "crates/omnishell-search"]
+members = [".", "crates/omnishell-core", "crates/omnishell-ui", "crates/omnishell-tray", "crates/omnishell-search"]
 
 [package]
 name = "omnishell"
@@ -33,6 +33,7 @@ name = "omnishell-tools"
 path = "src/bin/omnishell-tools.rs"
 
 [dependencies]
+omnishell-core = { path = "crates/omnishell-core" }
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.31"
 serde = { version = "1", features = ["derive"] }

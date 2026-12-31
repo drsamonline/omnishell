@@ -30,12 +30,12 @@ pub fn ui(
         cols[0].add_space(6.0);
         app_card(
             &mut cols[0], "Task Manager & WinTools", "Ctrl+Alt+M · Processes, RAM trim, Drives, Notepad, Calc, Ping.",
-            Some(&mut config.features.system), "omnishell-taskmgr.exe", ActiveTab::System, tab, status, theme,
+            Some(&mut config.features.taskmgr), "omnishell-taskmgr.exe", ActiveTab::System, tab, status, theme,
         );
 
         app_card(
             &mut cols[1], "Windows & Workspaces", "Ctrl+Alt+W · Pin, Roll, Glass, Force-Resize, 4 Workspaces.",
-            Some(&mut config.features.windows), "omnishell-winmgr.exe", ActiveTab::Windows, tab, status, theme,
+            Some(&mut config.features.winmgr), "omnishell-winmgr.exe", ActiveTab::Windows, tab, status, theme,
         );
         cols[1].add_space(6.0);
         app_card(
@@ -74,7 +74,7 @@ pub fn ui(
             }
         }
         ui.separator();
-        if setting_toggle_row(ui, "Boss / Panic Key (Ctrl+Alt+P)", "Instantly mute audio and minimize all open windows.", &mut config.features.panic, theme) {
+        if setting_toggle_row(ui, "Boss / Panic Key (Ctrl+Alt+P)", "Instantly mute audio and minimize all open windows.", &mut config.features.panic_widget, theme) {
             let _ = config.save();
         }
         ui.separator();

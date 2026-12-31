@@ -62,7 +62,7 @@ impl OmniApp {
     }
 
     pub fn trigger_panic(&mut self) {
-        if !self.config.features.panic {
+        if !self.config.features.panic_widget {
             self.status = "Boss/Panic feature is turned OFF in Overview".into();
             return;
         }
@@ -169,10 +169,10 @@ impl eframe::App for OmniApp {
                     (ActiveTab::Home, "Overview & Modules", "home overview modules boot", true),
                     (ActiveTab::Launcher, "Command & Calc", "launcher search calc hotword", true),
                     (ActiveTab::Files, "Files & Disk Map", "files explorer zip find folder", self.config.features.files),
-                    (ActiveTab::Windows, "Windows & Desktops", "windows pin roll glass resize desktop", self.config.features.windows),
+                    (ActiveTab::Windows, "Windows & Desktops", "windows pin roll glass resize desktop", self.config.features.winmgr),
                     (ActiveTab::Display, "Display & Keep-Awake", "display night light kelvin awake wallpaper", self.config.features.display),
-                    (ActiveTab::Media, "Capture & Media", "media screenshot photo audio music", self.config.features.media),
-                    (ActiveTab::System, "TaskMgr & WinTools", "system taskmgr process startup net ping hash", self.config.features.system),
+                    (ActiveTab::Media, "Capture & Media", "media screenshot photo audio music", self.config.features.capture || self.config.features.photo || self.config.features.audio),
+                    (ActiveTab::System, "TaskMgr & WinTools", "system taskmgr process startup net ping hash", self.config.features.taskmgr),
                     (ActiveTab::Settings, "Settings & Privacy", "settings theme hotkeys panic privacy", true),
                 ];
 
@@ -203,7 +203,7 @@ impl eframe::App for OmniApp {
                         {
                             self.radial_open = !self.radial_open;
                         }
-                        if self.config.features.panic
+                        if self.config.features.panic_widget
                             && ui.add(egui::Button::new(RichText::new("PANIC").size(11.0).color(Color32::WHITE)).fill(theme.danger)).clicked()
                         {
                             self.trigger_panic();

@@ -1,0 +1,147 @@
+use crate::theme::ThemePalette;
+use crate::window::to_wide;
+
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::RECT;
+#[cfg(windows)]
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HDC, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+};
+
+/// Draw a card with rounded background, border, left accent stripe, bold title, and 1-line description.
+#[cfg(windows)]
+pub fn draw_card(
+    hdc: HDC,
+    rect: RECT,
+    title: &str,
+    desc: &str,
+    accent: u32,
+    palette: &ThemePalette,
+) {
+    unsafe {
+        let radius = if palette.id == "win98" || palette.id == "terminal" { 4 } else { 12 };
+        let bg_brush = CreateSolidBrush(palette.card);
+        let border_pen = CreatePen(PS_SOLID, 1, palette.border);
+        let old_brush = SelectObject(hdc, bg_brush);
+        let old_pen = SelectObject(hdc, border_pen);
+        RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(bg_brush);
+        DeleteObject(border_pen);
+
+        // Left accent stripe
+        let stripe_brush = CreateSolidBrush(accent);
+        let stripe_pen = CreatePen(PS_SOLID, 1, accent);
+        let ob = SelectObject(hdc, stripe_brush);
+        let op = SelectObject(hdc, stripe_pen);
+        let stripe_r = RECT {
+            left: rect.left + 1,
+            top: rect.top + 6,
+            right: (rect.left + 4).min(rect.right - 1),
+            bottom: (rect.bottom - 6).max(rect.top + 7),
+        };
+        if stripe_r.bottom > stripe_r.top && stripe_r.right > stripe_r.left {
+            RoundRect(hdc, stripe_r.left, stripe_r.top, stripe_r.right, stripe_r.bottom, 2, 2);
+        }
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(stripe_brush);
+        DeleteObject(stripe_pen);
+
+        let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
+        let face = to_wide("Segoe UI");
+
+        let title_font = CreateFontW(
+            -15, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_SWISS) as u32, face.as_ptr(),
+        );
+        let old_font = SelectObject(hdc, title_font);
+        SetTextColor(hdc, palette.text);
+        let mut title_rect = RECT {
+            left: rect.left + 12,
+            top: rect.top + 8,
+            right: rect.right - 12,
+            bottom: rect.top + 30,
+        };
+        let title_w = to_wide(title);
+        DrawTextW(
+            hdc,
+            title_w.as_ptr(),
+            (title_w.len() - 1) as i32,
+            &mut title_rect,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+        DeleteObject(title_font);
+
+        if !desc.is_empty() {
+            let desc_font = CreateFontW(
+                -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_SWISS) as u32, face.as_ptr(),
+            );
+            let of = SelectObject(hdc, desc_font);
+            SetTextColor(hdc, palette.muted);
+            let mut desc_rect = RECT {
+                left: rect.left + 12,
+                top: rect.top + 32,
+                right: rect.right - 12,
+                bottom: rect.bottom - 8,
+            };
+            let desc_w = to_wide(desc);
+            DrawTextW(
+                hdc,
+                desc_w.as_ptr(),
+                (desc_w.len() - 1) as i32,
+                &mut desc_rect,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(hdc, of);
+            DeleteObject(desc_font);
+        }
+
+        SetBkMode(hdc, old_bk);
+    }
+}
+
+/// Draw a pill-shaped ON/OFF toggle switch.
+#[cfg(windows)]
+pub fn draw_toggle_pill(hdc: HDC, rect: RECT, on: bool, palette: &ThemePalette) {
+    unsafe {
+        let h = (rect.bottom - rect.top).max(12);
+        let track_color = if on { palette.ok } else { palette.border };
+        let track_brush = CreateSolidBrush(track_color);
+        let track_pen = CreatePen(PS_SOLID, 1, track_color);
+        let ob = SelectObject(hdc, track_brush);
+        let op = SelectObject(hdc, track_pen);
+        RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, h, h);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(track_brush);
+        DeleteObject(track_pen);
+
+        let pad = 3.min(h / 4);
+        let knob_d = (h - pad * 2).max(6);
+        let knob_left = if on {
+            rect.right - pad - knob_d
+        } else {
+            rect.left + pad
+        };
+        let knob_top = rect.top + pad;
+        let knob_color = crate::theme::rgb(255, 255, 255);
+        let knob_brush = CreateSolidBrush(knob_color);
+        let knob_pen = CreatePen(PS_SOLID, 1, knob_color);
+        let ob2 = SelectObject(hdc, knob_brush);
+        let op2 = SelectObject(hdc, knob_pen);
+        Ellipse(hdc, knob_left, knob_top, knob_left + knob_d, knob_top + knob_d);
+        SelectObject(hdc, ob2);
+        SelectObject(hdc, op2);
+        DeleteObject(knob_brush);
+        DeleteObject(knob_pen);
+    }
+}

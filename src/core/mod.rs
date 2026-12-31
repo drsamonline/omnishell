@@ -1,6 +1,2 @@
-pub mod calc;
-pub mod config;
+pub use omnishell_core::{archive, calc, color_temp, config, search};
 pub mod theme;
-pub mod search;
-pub mod archive;
-pub mod color_temp;
