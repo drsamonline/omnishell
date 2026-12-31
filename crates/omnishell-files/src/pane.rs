@@ -7,7 +7,36 @@ use omnishell_ui::{dpi_scale, draw_icon_glyph, to_wide, IconKind, ThemePalette};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+static LAST_FILE_OP_STATUS: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_file_op_status(msg: String) {
+    if let Ok(mut g) = LAST_FILE_OP_STATUS.lock() {
+        *g = Some(msg);
+    }
+}
+
+pub fn take_last_file_op_status() -> Option<String> {
+    LAST_FILE_OP_STATUS.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Returns `true` if `dst_dir` is the same folder as `src` or a descendant of `src`.
+pub fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
+    let src_resolved = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_resolved = std::fs::canonicalize(dst_dir).unwrap_or_else(|_| dst_dir.to_path_buf());
+    let s = norm_path_str(&src_resolved);
+    let d = norm_path_str(&dst_resolved);
+    if s == d {
+        return true;
+    }
+    if s.ends_with('\\') {
+        d.starts_with(&s)
+    } else {
+        d.len() > s.len() && d.starts_with(&s) && d.as_bytes()[s.len()] == b'\\'
+    }
+}
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -591,11 +620,18 @@ pub fn delete_to_recycle_async(paths: Vec<PathBuf>, pane_idx: usize, notify_hwnd
     if paths.is_empty() {
         return;
     }
+    let count = paths.len();
     std::thread::spawn(move || {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
         use windows_sys::Win32::UI::Shell::{
             SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
             FO_DELETE, SHFILEOPSTRUCTW,
         };
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let com_init = hr == 0 || hr == 1;
+
         let mut buf: Vec<u16> = Vec::new();
         for p in &paths {
             buf.extend(p.to_string_lossy().encode_utf16());
@@ -612,8 +648,23 @@ pub fn delete_to_recycle_async(paths: Vec<PathBuf>, pane_idx: usize, notify_hwnd
             hNameMappings: std::ptr::null_mut(),
             lpszProgressTitle: std::ptr::null(),
         };
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        let aborted = op.fAnyOperationsAborted != 0;
+        if com_init {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+
+        if rc != 0 {
+            set_last_file_op_status(format!("Delete failed (shell error 0x{rc:X})"));
+        } else if aborted {
+            set_last_file_op_status("Delete operation aborted".into());
+        } else {
+            set_last_file_op_status(format!("Moved {count} item(s) to Recycle Bin"));
+        }
+
         unsafe {
-            SHFileOperationW(&mut op);
             if notify_hwnd != 0 {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     notify_hwnd as HWND,
@@ -812,25 +863,52 @@ pub fn paste_clipboard_async(dest_dir: PathBuf, pane_idx: usize, notify_hwnd: is
         return false;
     };
     std::thread::spawn(move || {
+        let mut done = 0usize;
+        let mut skipped_self = 0usize;
+        let mut errors = 0usize;
         for src in sources {
+            if src.is_dir() && is_same_or_descendant(&src, &dest_dir) {
+                skipped_self += 1;
+                continue;
+            }
             let Some(name) = src.file_name() else { continue };
             let dst = unique_dest_path(&dest_dir, name);
-            if is_cut {
-                if std::fs::rename(&src, &dst).is_err() {
-                    if src.is_dir() {
-                        if copy_dir_recursive(&src, &dst).is_ok() {
-                            let _ = std::fs::remove_dir_all(&src);
-                        }
-                    } else if std::fs::copy(&src, &dst).is_ok() {
-                        let _ = std::fs::remove_file(&src);
-                    }
+            if src.is_dir() && is_same_or_descendant(&src, &dst) {
+                skipped_self += 1;
+                continue;
+            }
+            let res = if is_cut {
+                if std::fs::rename(&src, &dst).is_ok() {
+                    Ok(())
+                } else if src.is_dir() {
+                    copy_dir_recursive(&src, &dst).and_then(|_| std::fs::remove_dir_all(&src))
+                } else {
+                    std::fs::copy(&src, &dst)
+                        .map(|_| ())
+                        .and_then(|_| std::fs::remove_file(&src))
                 }
             } else if src.is_dir() {
-                let _ = copy_dir_recursive(&src, &dst);
+                copy_dir_recursive(&src, &dst)
             } else {
-                let _ = std::fs::copy(&src, &dst);
+                std::fs::copy(&src, &dst).map(|_| ())
+            };
+            match res {
+                Ok(_) => done += 1,
+                Err(_) => errors += 1,
             }
         }
+
+        let verb = if is_cut { "Moved" } else { "Copied" };
+        if skipped_self > 0 && done == 0 && errors == 0 {
+            set_last_file_op_status("Skipped pasting folder into itself or a subfolder".into());
+        } else if errors > 0 || skipped_self > 0 {
+            set_last_file_op_status(format!(
+                "{verb} {done} item(s) ({skipped_self} skipped, {errors} failed)"
+            ));
+        } else {
+            set_last_file_op_status(format!("{verb} {done} item(s)"));
+        }
+
         unsafe {
             if notify_hwnd != 0 {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -1431,5 +1509,33 @@ mod tests {
         let four = compute_pane_rects(area, PaneLayoutMode::Four, 6);
         assert_eq!(four.len(), 4);
         assert!(four[0].bottom < four[2].top);
+    }
+
+    #[test]
+    fn test_is_same_or_descendant_guard() {
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\Foo\Bar"),
+            Path::new(r"C:\Foo\Bar")
+        ));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\Foo\Bar"),
+            Path::new(r"c:\foo\bar\sub\deep")
+        ));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\Foo\Bar\"),
+            Path::new(r"C:\Foo\Bar\sub")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\Foo\Bar"),
+            Path::new(r"C:\Foo\Bar2")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new(r"C:\Foo\Bar"),
+            Path::new(r"C:\Foo\Other")
+        ));
+        assert!(is_same_or_descendant(
+            Path::new(r"C:\"),
+            Path::new(r"C:\Users")
+        ));
     }
 }

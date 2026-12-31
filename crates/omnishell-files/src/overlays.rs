@@ -292,7 +292,7 @@ pub enum ZipJob {
 
 pub enum ZipResult {
     Listed(PathBuf, Result<Vec<ArchiveEntry>, String>),
-    Packed(usize, Result<(PathBuf, usize), String>),
+    Packed(usize, Result<(PathBuf, usize, Vec<ArchiveEntry>), String>),
     Extracted(usize, Result<(PathBuf, usize), String>),
 }
 
@@ -374,7 +374,10 @@ impl OverlayWorkers {
                             pane_idx,
                             notify_hwnd,
                         } => {
-                            let res = pack_multiple(&sources, &dst_zip).map(|n| (dst_zip, n));
+                            let res = pack_multiple(&sources, &dst_zip).map(|n| {
+                                let entries = list_zip(&dst_zip).unwrap_or_default();
+                                (dst_zip, n, entries)
+                            });
                             let _ = zip_tx_out.send(ZipResult::Packed(pane_idx, res));
                             post_msg(notify_hwnd, WM_APP_ZIP_DONE);
                         }
@@ -526,15 +529,13 @@ impl OverlayWorkers {
                     overlay.zip_status = format!("ZIP error: {e}");
                     overlay.zip_entries.clear();
                 }
-                ZipResult::Packed(pane_idx, Ok((dst, n))) => {
+                ZipResult::Packed(pane_idx, Ok((dst, n, entries))) => {
                     overlay.zip_status = format!(
                         "Packed {n} file(s) -> {}",
                         dst.file_name().unwrap_or_default().to_string_lossy()
                     );
-                    overlay.zip_archive = Some(dst.clone());
-                    if let Ok(entries) = list_zip(&dst) {
-                        overlay.zip_entries = entries;
-                    }
+                    overlay.zip_archive = Some(dst);
+                    overlay.zip_entries = entries;
                     reload_pane = Some(pane_idx);
                 }
                 ZipResult::Packed(_, Err(e)) => {
@@ -747,6 +748,30 @@ pub fn overlay_card_rect(hwnd: HWND, pane_rect: RECT) -> RECT {
         right: card.right,
         bottom: card.bottom,
     }
+}
+
+#[cfg(windows)]
+pub fn ensure_xfind_selected_visible(
+    hwnd: HWND,
+    pane_rect: RECT,
+    overlay: &mut OverlayState,
+) {
+    let s = |px: i32| dpi_scale(hwnd, px);
+    let card = overlay_card_rect(hwnd, pane_rect);
+    let list_top = card.top + s(98);
+    let list_bottom = card.bottom - s(12);
+    let list_h = (list_bottom - list_top).max(1);
+    let row_h = s(34);
+    let total_h = (overlay.xfind_hits.len() as i32) * row_h;
+    overlay.xfind_max_scroll = (total_h - list_h).max(0);
+    let top_y = (overlay.xfind_selected as i32) * row_h;
+    let bot_y = top_y + row_h;
+    if top_y < overlay.xfind_scroll {
+        overlay.xfind_scroll = top_y;
+    } else if bot_y > overlay.xfind_scroll + list_h {
+        overlay.xfind_scroll = (bot_y - list_h).max(0);
+    }
+    overlay.xfind_scroll = overlay.xfind_scroll.clamp(0, overlay.xfind_max_scroll);
 }
 
 #[cfg(windows)]

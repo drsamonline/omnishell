@@ -12,20 +12,22 @@ use omnishell_ui::{
     dpi_scale, draw_icon_btn, empty_working_set, get_theme, init_win32_app, to_wide, IconKind,
 };
 use overlays::{
-    apply_color_swatch, apply_icon_preset, overlay_search_edit_rect, paint_overlay,
-    reset_folder_style, OverlayAction, OverlayHit, OverlayKind, OverlayState, OverlayWorkers,
-    WM_APP_DISKMAP_READY, WM_APP_XFIND_READY, WM_APP_ZIP_DONE,
+    apply_color_swatch, apply_icon_preset, ensure_xfind_selected_visible,
+    overlay_search_edit_rect, paint_overlay, reset_folder_style, OverlayAction, OverlayHit,
+    OverlayKind, OverlayState, OverlayWorkers, WM_APP_DISKMAP_READY, WM_APP_XFIND_READY,
+    WM_APP_ZIP_DONE,
 };
 use pane::{
     compute_pane_rects, copy_paths_to_clipboard, delete_to_recycle_async, open_file_shell,
     paint_pane, pane_col_header_height, pane_header_height, pane_row_height, paste_clipboard_async,
-    rename_edit_rect, PaneHit, PaneHitKind, PaneLayoutMode, PaneRect, PaneState, PaneWorker,
-    WM_APP_PANE_LISTED, WM_APP_PANE_RELOAD,
+    rename_edit_rect, take_last_file_op_status, PaneHit, PaneHitKind, PaneLayoutMode, PaneRect,
+    PaneState, PaneWorker, WM_APP_PANE_LISTED, WM_APP_PANE_RELOAD,
 };
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tree::{
     enumerate_drives, enumerate_quick_access, paint_tree, FileTreeModel, TreeHit, TreeWorker,
     WM_APP_TREE_LOADED,
@@ -49,12 +51,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetMessageW, GetParent, GetWindowTextW, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WNDPROC, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const APP_CLASS: &str = "OmniShellFilesCls";
@@ -64,7 +67,11 @@ const IDC_OVERLAY_EDIT: usize = 3003;
 const IDC_RENAME_EDIT: usize = 3004;
 const TIMER_TRIM: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_INIT_OVERLAY: u32 = WM_APP + 108;
+
+static ORIG_EDIT_PROC: AtomicUsize = AtomicUsize::new(0);
+static SUPPRESS_EDIT_EVENTS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOptions {
@@ -149,10 +156,8 @@ struct ExplorerState {
     filter_edit: HWND,
     overlay_edit: HWND,
     rename_edit: HWND,
-    orig_edit_proc: usize,
     edit_font: isize,
     edit_brush: (u32, isize),
-    suppress_edit_events: bool,
     rename: Option<RenameSession>,
     status: String,
     hovered_pt: Option<POINT>,
@@ -195,24 +200,96 @@ unsafe fn read_edit_text(hwnd: HWND) -> String {
     }
 }
 
-unsafe fn set_edit_text_quiet(st: &mut ExplorerState, hwnd: HWND, text: &str) {
+#[derive(Clone, Copy)]
+enum FocusTarget {
+    Main,
+    Edit(HWND, bool),
+}
+
+struct EditPlacement {
+    hwnd: HWND,
+    rect: Option<RECT>,
+    visible: bool,
+}
+
+#[derive(Default)]
+struct UiEffects {
+    placements: Vec<EditPlacement>,
+    set_texts: Vec<(HWND, String)>,
+    focus: Option<FocusTarget>,
+    invalidate: bool,
+    open_shell: Option<PathBuf>,
+    set_font: Option<(isize, [HWND; 4])>,
+}
+
+unsafe fn set_edit_text_quiet(hwnd: HWND, text: &str) {
     if hwnd.is_null() {
         return;
     }
-    st.suppress_edit_events = true;
+    SUPPRESS_EDIT_EVENTS.store(true, Ordering::SeqCst);
     let w = to_wide(text);
     SetWindowTextW(hwnd, w.as_ptr());
-    st.suppress_edit_events = false;
+    SUPPRESS_EDIT_EVENTS.store(false, Ordering::SeqCst);
 }
 
-unsafe fn sync_toolbar_edits(st: &mut ExplorerState) {
+unsafe fn apply_effects(main_hwnd: HWND, eff: UiEffects) {
+    if let Some((font, edits)) = eff.set_font {
+        for ed in edits {
+            if !ed.is_null() {
+                SendMessageW(ed, 0x0030 /* WM_SETFONT */, font as WPARAM, 1);
+            }
+        }
+    }
+    for (ed, txt) in eff.set_texts {
+        set_edit_text_quiet(ed, &txt);
+    }
+    for p in eff.placements {
+        if p.hwnd.is_null() {
+            continue;
+        }
+        if let Some(rc) = p.rect {
+            MoveWindow(
+                p.hwnd,
+                rc.left,
+                rc.top,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                1,
+            );
+        }
+        ShowWindow(p.hwnd, if p.visible { SW_SHOW } else { SW_HIDE });
+    }
+    if let Some(target) = eff.focus {
+        match target {
+            FocusTarget::Main => {
+                SetFocus(main_hwnd);
+            }
+            FocusTarget::Edit(ed, select_all) => {
+                if !ed.is_null() {
+                    SetFocus(ed);
+                    if select_all {
+                        SendMessageW(ed, EM_SETSEL, 0, -1);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = eff.open_shell {
+        open_file_shell(&path);
+    }
+    if eff.invalidate {
+        InvalidateRect(main_hwnd, ptr::null(), 0);
+    }
+}
+
+fn queue_toolbar_sync(st: &ExplorerState, eff: &mut UiEffects) {
     let active_path = st.panes[st.active_pane].path.to_string_lossy().to_string();
     let active_filter = st.panes[st.active_pane].filter.clone();
-    set_edit_text_quiet(st, st.addr_edit, &active_path);
-    set_edit_text_quiet(st, st.filter_edit, &active_filter);
+    eff.set_texts.push((st.addr_edit, active_path));
+    eff.set_texts.push((st.filter_edit, active_filter));
 }
 
-unsafe fn layout_controls(st: &mut ExplorerState, client: RECT) {
+fn compute_layout(st: &mut ExplorerState, client: RECT, eff: &mut UiEffects) {
     let hwnd = st.hwnd;
     let s = |px: i32| dpi_scale(hwnd, px);
     let tb_h = s(44);
@@ -221,10 +298,7 @@ unsafe fn layout_controls(st: &mut ExplorerState, client: RECT) {
     let btn_sz = s(28);
     let gap = s(5);
 
-    // Left buttons: Back, Forward, Up, Refresh, Tree
     let left_x = pad + 5 * (btn_sz + gap);
-
-    // Right controls: 3 layout pills (24px each) + 4 overlay icons (28px each) + filter (150px)
     let mode_w = s(24);
     let right_btns_w = 3 * mode_w + 2 * s(2) + s(8) + 4 * (btn_sz + gap);
     let avail_mid = (client.right - pad - right_btns_w - left_x).max(s(140));
@@ -234,13 +308,31 @@ unsafe fn layout_controls(st: &mut ExplorerState, client: RECT) {
     let edit_y = (tb_h - edit_h) / 2;
 
     if !st.addr_edit.is_null() {
-        MoveWindow(st.addr_edit, left_x, edit_y, addr_w, edit_h, 1);
+        eff.placements.push(EditPlacement {
+            hwnd: st.addr_edit,
+            rect: Some(RECT {
+                left: left_x,
+                top: edit_y,
+                right: left_x + addr_w,
+                bottom: edit_y + edit_h,
+            }),
+            visible: true,
+        });
     }
     if !st.filter_edit.is_null() {
-        MoveWindow(st.filter_edit, left_x + addr_w + s(6), edit_y, filter_w, edit_h, 1);
+        let fl = left_x + addr_w + s(6);
+        eff.placements.push(EditPlacement {
+            hwnd: st.filter_edit,
+            rect: Some(RECT {
+                left: fl,
+                top: edit_y,
+                right: fl + filter_w,
+                bottom: edit_y + edit_h,
+            }),
+            visible: true,
+        });
     }
 
-    // Content geometry (tree + panes)
     let content_top = tb_h;
     let content_bottom = (client.bottom - status_h).max(content_top + s(80));
     let tree_w = if st.tree.visible {
@@ -271,68 +363,83 @@ unsafe fn layout_controls(st: &mut ExplorerState, client: RECT) {
         })
         .collect();
 
-    // Overlay search edit (only visible when XFind is open)
     if !st.overlay_edit.is_null() {
         if st.overlay.kind == OverlayKind::XFind {
             if let Some(&pr) = st.pane_rects.get(st.active_pane) {
                 let erc = overlay_search_edit_rect(hwnd, pr);
-                MoveWindow(
-                    st.overlay_edit,
-                    erc.left,
-                    erc.top,
-                    (erc.right - erc.left).max(s(80)),
-                    (erc.bottom - erc.top).max(s(22)),
-                    1,
-                );
-                ShowWindow(st.overlay_edit, SW_SHOW);
+                eff.placements.push(EditPlacement {
+                    hwnd: st.overlay_edit,
+                    rect: Some(RECT {
+                        left: erc.left,
+                        top: erc.top,
+                        right: erc.left + (erc.right - erc.left).max(s(80)),
+                        bottom: erc.top + (erc.bottom - erc.top).max(s(22)),
+                    }),
+                    visible: true,
+                });
             }
         } else {
-            ShowWindow(st.overlay_edit, SW_HIDE);
+            eff.placements.push(EditPlacement {
+                hwnd: st.overlay_edit,
+                rect: None,
+                visible: false,
+            });
         }
     }
 
-    // Inline F2 rename edit
     if !st.rename_edit.is_null() {
         if let Some(ref ren) = st.rename {
             if let Some(&pr) = st.pane_rects.get(ren.pane_idx) {
                 let pane = &st.panes[ren.pane_idx];
                 if let Some(rrc) = rename_edit_rect(hwnd, pr, pane, pane.cursor) {
-                    MoveWindow(
-                        st.rename_edit,
-                        rrc.left,
-                        rrc.top,
-                        (rrc.right - rrc.left).max(s(80)),
-                        (rrc.bottom - rrc.top).max(s(18)),
-                        1,
-                    );
-                    ShowWindow(st.rename_edit, SW_SHOW);
+                    eff.placements.push(EditPlacement {
+                        hwnd: st.rename_edit,
+                        rect: Some(RECT {
+                            left: rrc.left,
+                            top: rrc.top,
+                            right: rrc.left + (rrc.right - rrc.left).max(s(80)),
+                            bottom: rrc.top + (rrc.bottom - rrc.top).max(s(18)),
+                        }),
+                        visible: true,
+                    });
                 } else {
-                    ShowWindow(st.rename_edit, SW_HIDE);
+                    eff.placements.push(EditPlacement {
+                        hwnd: st.rename_edit,
+                        rect: None,
+                        visible: false,
+                    });
                 }
             }
         } else {
-            ShowWindow(st.rename_edit, SW_HIDE);
+            eff.placements.push(EditPlacement {
+                hwnd: st.rename_edit,
+                rect: None,
+                visible: false,
+            });
         }
     }
 }
 
-unsafe fn navigate_pane(st: &mut ExplorerState, pane_idx: usize, target: PathBuf) {
+unsafe fn navigate_pane(
+    st: &mut ExplorerState,
+    pane_idx: usize,
+    target: PathBuf,
+    eff: &mut UiEffects,
+) {
     let req = st.panes[pane_idx].navigate_to(target.clone());
     st.pane_worker.request(req, st.hwnd as isize);
     if pane_idx == st.active_pane {
         st.tree.select_by_path(&target);
-        sync_toolbar_edits(st);
+        queue_toolbar_sync(st, eff);
     }
 }
 
-unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind) {
+unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind, client: RECT, eff: &mut UiEffects) {
     if kind == OverlayKind::None || st.overlay.kind == kind {
         st.overlay.kind = OverlayKind::None;
-        let mut rc: RECT = zeroed();
-        GetClientRect(st.hwnd, &mut rc);
-        layout_controls(st, rc);
-        SetFocus(st.hwnd);
-        InvalidateRect(st.hwnd, ptr::null(), 0);
+        compute_layout(st, client, eff);
+        eff.focus = Some(FocusTarget::Main);
+        eff.invalidate = true;
         return;
     }
 
@@ -347,7 +454,7 @@ unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind) {
         OverlayKind::XFind => {
             st.overlay.xfind_root = active_path.clone();
             let q = st.overlay.xfind_query.clone();
-            set_edit_text_quiet(st, st.overlay_edit, &q);
+            eff.set_texts.push((st.overlay_edit, q.clone()));
             if !q.trim().is_empty() {
                 st.overlay_workers
                     .request_xfind(&mut st.overlay, active_path, q, st.hwnd as isize);
@@ -379,12 +486,7 @@ unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind) {
                 .or_else(|| {
                     cursor_ent
                         .as_ref()
-                        .filter(|e| {
-                            !e.is_dir
-                                && e.name
-                                    .to_ascii_lowercase()
-                                    .ends_with(".zip")
-                        })
+                        .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".zip"))
                         .map(|e| e.path.clone())
                 });
 
@@ -396,7 +498,8 @@ unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind) {
                 st.overlay.zip_entries.clear();
                 if selected_paths.is_empty() {
                     st.overlay.zip_sources = vec![active_path.clone()];
-                    st.overlay.zip_status = format!("Ready to pack folder: {}", active_path.to_string_lossy());
+                    st.overlay.zip_status =
+                        format!("Ready to pack folder: {}", active_path.to_string_lossy());
                 } else {
                     st.overlay.zip_status =
                         format!("Ready to pack {} selected item(s)", selected_paths.len());
@@ -414,17 +517,19 @@ unsafe fn open_overlay(st: &mut ExplorerState, kind: OverlayKind) {
         OverlayKind::None => {}
     }
 
-    let mut rc: RECT = zeroed();
-    GetClientRect(st.hwnd, &mut rc);
-    layout_controls(st, rc);
+    compute_layout(st, client, eff);
     if kind == OverlayKind::XFind && !st.overlay_edit.is_null() {
-        SetFocus(st.overlay_edit);
-        SendMessageW(st.overlay_edit, EM_SETSEL, 0, -1);
+        eff.focus = Some(FocusTarget::Edit(st.overlay_edit, true));
     }
-    InvalidateRect(st.hwnd, ptr::null(), 0);
+    eff.invalidate = true;
 }
 
-unsafe fn activate_xfind_hit(st: &mut ExplorerState, idx: usize) {
+unsafe fn activate_xfind_hit(
+    st: &mut ExplorerState,
+    idx: usize,
+    client: RECT,
+    eff: &mut UiEffects,
+) {
     let Some(hit) = st.overlay.xfind_hits.get(idx).cloned() else {
         return;
     };
@@ -441,16 +546,14 @@ unsafe fn activate_xfind_hit(st: &mut ExplorerState, idx: usize) {
         st.panes[active].pending_select_path = Some(hit.path.clone());
     }
     st.overlay.kind = OverlayKind::None;
-    navigate_pane(st, active, nav_dir);
-    let mut rc: RECT = zeroed();
-    GetClientRect(st.hwnd, &mut rc);
-    layout_controls(st, rc);
-    SetFocus(st.hwnd);
+    navigate_pane(st, active, nav_dir, eff);
+    compute_layout(st, client, eff);
+    eff.focus = Some(FocusTarget::Main);
     st.status = format!("Jumped to {}", hit.path.to_string_lossy());
-    InvalidateRect(st.hwnd, ptr::null(), 0);
+    eff.invalidate = true;
 }
 
-unsafe fn start_rename(st: &mut ExplorerState) {
+unsafe fn start_rename(st: &mut ExplorerState, client: RECT, eff: &mut UiEffects) {
     let active = st.active_pane;
     let Some(ent) = st.panes[active].cursor_entry().cloned() else {
         return;
@@ -459,26 +562,27 @@ unsafe fn start_rename(st: &mut ExplorerState) {
         pane_idx: active,
         old_path: ent.path.clone(),
     });
-    set_edit_text_quiet(st, st.rename_edit, &ent.name);
-    let mut rc: RECT = zeroed();
-    GetClientRect(st.hwnd, &mut rc);
-    layout_controls(st, rc);
-    SetFocus(st.rename_edit);
-    SendMessageW(st.rename_edit, EM_SETSEL, 0, -1);
-    InvalidateRect(st.hwnd, ptr::null(), 0);
+    eff.set_texts.push((st.rename_edit, ent.name));
+    compute_layout(st, client, eff);
+    eff.focus = Some(FocusTarget::Edit(st.rename_edit, true));
+    eff.invalidate = true;
 }
 
-unsafe fn commit_rename(st: &mut ExplorerState) {
+unsafe fn commit_rename(st: &mut ExplorerState, raw_name: &str, eff: &mut UiEffects) {
     let Some(ren) = st.rename.take() else {
         return;
     };
-    let new_name = read_edit_text(st.rename_edit).trim().to_string();
-    ShowWindow(st.rename_edit, SW_HIDE);
-    SetFocus(st.hwnd);
+    let new_name = raw_name.trim().to_string();
+    eff.placements.push(EditPlacement {
+        hwnd: st.rename_edit,
+        rect: None,
+        visible: false,
+    });
+    eff.focus = Some(FocusTarget::Main);
 
     if new_name.is_empty() || new_name.contains('\\') || new_name.contains('/') {
         st.status = "Rename cancelled (invalid name)".into();
-        InvalidateRect(st.hwnd, ptr::null(), 0);
+        eff.invalidate = true;
         return;
     }
     if let Some(parent) = ren.old_path.parent() {
@@ -497,28 +601,32 @@ unsafe fn commit_rename(st: &mut ExplorerState) {
             }
         }
     }
-    InvalidateRect(st.hwnd, ptr::null(), 0);
+    eff.invalidate = true;
 }
 
-unsafe fn cancel_rename(st: &mut ExplorerState) {
+fn cancel_rename(st: &mut ExplorerState, eff: &mut UiEffects) {
     if st.rename.take().is_some() {
-        ShowWindow(st.rename_edit, SW_HIDE);
-        SetFocus(st.hwnd);
-        InvalidateRect(st.hwnd, ptr::null(), 0);
+        eff.placements.push(EditPlacement {
+            hwnd: st.rename_edit,
+            rect: None,
+            visible: false,
+        });
+        eff.focus = Some(FocusTarget::Main);
+        eff.invalidate = true;
     }
 }
 
-unsafe fn open_pane_cursor_item(st: &mut ExplorerState, pane_idx: usize) {
+unsafe fn open_pane_cursor_item(st: &mut ExplorerState, pane_idx: usize, eff: &mut UiEffects) {
     let Some(ent) = st.panes[pane_idx].cursor_entry().cloned() else {
         return;
     };
     if ent.is_dir {
-        navigate_pane(st, pane_idx, ent.path);
+        navigate_pane(st, pane_idx, ent.path, eff);
     } else {
-        open_file_shell(&ent.path);
+        eff.open_shell = Some(ent.path);
         st.status = format!("Opened {}", ent.name);
     }
-    InvalidateRect(st.hwnd, ptr::null(), 0);
+    eff.invalidate = true;
 }
 
 unsafe fn ensure_cursor_visible(st: &mut ExplorerState, pane_idx: usize) {
@@ -538,18 +646,16 @@ unsafe fn ensure_cursor_visible(st: &mut ExplorerState, pane_idx: usize) {
     }
 }
 
-unsafe fn switch_active_pane(st: &mut ExplorerState, idx: usize) {
+fn switch_active_pane(st: &mut ExplorerState, idx: usize, client: RECT, eff: &mut UiEffects) {
     let count = st.layout.count();
     let clamped = idx.min(count.saturating_sub(1));
     if clamped != st.active_pane {
         st.active_pane = clamped;
-        sync_toolbar_edits(st);
+        queue_toolbar_sync(st, eff);
         let p = st.panes[clamped].path.clone();
         st.tree.select_by_path(&p);
         if st.overlay.is_open() {
-            let mut rc: RECT = zeroed();
-            GetClientRect(st.hwnd, &mut rc);
-            layout_controls(st, rc);
+            compute_layout(st, client, eff);
         }
     }
 }
@@ -704,54 +810,44 @@ unsafe fn paint_all(hwnd: HWND, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
         }
 
         // --- File Tree ---
+        let st = &mut *st;
         st.tree_hits.clear();
         if st.tree.visible && st.tree_rect.right > st.tree_rect.left {
-            let mut thits = Vec::new();
-            let mut tree = std::mem::take(&mut st.tree);
-            let mut icons = std::mem::replace(&mut st.icons, IconCache::new());
             paint_tree(
                 hwnd,
                 mem_dc,
                 st.tree_rect,
-                &mut tree,
-                &mut icons,
+                &mut st.tree,
+                &mut st.icons,
                 &pal,
                 st.hovered_pt,
-                &mut thits,
+                &mut st.tree_hits,
             );
-            st.tree = tree;
-            st.icons = icons;
-            st.tree_hits = thits;
         }
 
         // --- 1/2/4 Panes ---
         st.pane_hits.clear();
         let pane_count = st.layout.count();
-        let mut phits = Vec::new();
         for idx in 0..pane_count {
             if let Some(&pr) = st.pane_rects.get(idx) {
-                let mut icons = std::mem::replace(&mut st.icons, IconCache::new());
                 paint_pane(
                     hwnd,
                     mem_dc,
                     pr,
                     &mut st.panes[idx],
                     idx == st.active_pane,
-                    &mut icons,
+                    &mut st.icons,
                     &pal,
                     st.hovered_pt,
-                    &mut phits,
+                    &mut st.pane_hits,
                 );
-                st.icons = icons;
             }
         }
-        st.pane_hits = phits;
 
         // --- Floating Overlay Card (anchored inside active pane) ---
         st.overlay_hits.clear();
         if st.overlay.is_open() {
             if let Some(&active_rc) = st.pane_rects.get(st.active_pane) {
-                let mut ohits = Vec::new();
                 paint_overlay(
                     hwnd,
                     mem_dc,
@@ -760,9 +856,8 @@ unsafe fn paint_all(hwnd: HWND, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
                     &mut st.overlay,
                     &pal,
                     st.hovered_pt,
-                    &mut ohits,
+                    &mut st.overlay_hits,
                 );
-                st.overlay_hits = ohits;
             }
         }
 
@@ -821,29 +916,39 @@ unsafe extern "system" fn edit_sub_proc(
     if msg == WM_KEYDOWN {
         let vk = wp as u16;
         let parent = GetParent(hwnd);
-        let handled = STATE.with(|cell| {
+        let edit_txt = if vk == VK_RETURN {
+            read_edit_text(hwnd)
+        } else {
+            String::new()
+        };
+        let mut client: RECT = zeroed();
+        GetClientRect(parent, &mut client);
+
+        let (handled, eff) = STATE.with(|cell| {
+            let mut eff = UiEffects::default();
             let mut borrow = cell.borrow_mut();
             let Some(st) = borrow.as_mut() else {
-                return false;
+                return (false, eff);
             };
             if hwnd == st.overlay_edit {
                 match vk {
                     VK_ESCAPE => {
                         let _ = st.overlay.close_on_escape();
-                        let mut rc: RECT = zeroed();
-                        GetClientRect(parent, &mut rc);
-                        layout_controls(st, rc);
-                        SetFocus(parent);
-                        InvalidateRect(parent, ptr::null(), 0);
-                        return true;
+                        compute_layout(st, client, &mut eff);
+                        eff.focus = Some(FocusTarget::Main);
+                        eff.invalidate = true;
+                        return (true, eff);
                     }
                     VK_DOWN => {
                         if !st.overlay.xfind_hits.is_empty() {
                             st.overlay.xfind_selected =
                                 (st.overlay.xfind_selected + 1) % st.overlay.xfind_hits.len();
-                            InvalidateRect(parent, ptr::null(), 0);
+                            if let Some(&pr) = st.pane_rects.get(st.active_pane) {
+                                ensure_xfind_selected_visible(parent, pr, &mut st.overlay);
+                            }
+                            eff.invalidate = true;
                         }
-                        return true;
+                        return (true, eff);
                     }
                     VK_UP => {
                         if !st.overlay.xfind_hits.is_empty() {
@@ -852,93 +957,98 @@ unsafe extern "system" fn edit_sub_proc(
                             } else {
                                 st.overlay.xfind_selected - 1
                             };
-                            InvalidateRect(parent, ptr::null(), 0);
+                            if let Some(&pr) = st.pane_rects.get(st.active_pane) {
+                                ensure_xfind_selected_visible(parent, pr, &mut st.overlay);
+                            }
+                            eff.invalidate = true;
                         }
-                        return true;
+                        return (true, eff);
                     }
                     VK_RETURN => {
                         if st.overlay.xfind_hits.is_empty() {
-                            let q = read_edit_text(st.overlay_edit);
                             let root = st.panes[st.active_pane].path.clone();
                             st.overlay_workers.request_xfind(
                                 &mut st.overlay,
                                 root,
-                                q,
+                                edit_txt,
                                 parent as isize,
                             );
-                            InvalidateRect(parent, ptr::null(), 0);
+                            eff.invalidate = true;
                         } else {
-                            activate_xfind_hit(st, st.overlay.xfind_selected);
+                            activate_xfind_hit(st, st.overlay.xfind_selected, client, &mut eff);
                         }
-                        return true;
+                        return (true, eff);
                     }
                     _ => {}
                 }
             } else if hwnd == st.rename_edit {
                 match vk {
                     VK_ESCAPE => {
-                        cancel_rename(st);
-                        return true;
+                        cancel_rename(st, &mut eff);
+                        return (true, eff);
                     }
                     VK_RETURN => {
-                        commit_rename(st);
-                        return true;
+                        commit_rename(st, &edit_txt, &mut eff);
+                        return (true, eff);
                     }
                     _ => {}
                 }
             } else if hwnd == st.addr_edit {
                 match vk {
                     VK_RETURN => {
-                        let raw = read_edit_text(st.addr_edit).trim().to_string();
+                        let raw = edit_txt.trim().to_string();
                         if !raw.is_empty() {
                             let p = PathBuf::from(&raw);
                             if p.is_dir() {
                                 let active = st.active_pane;
-                                navigate_pane(st, active, p);
-                                SetFocus(parent);
-                                InvalidateRect(parent, ptr::null(), 0);
+                                navigate_pane(st, active, p, &mut eff);
+                                eff.focus = Some(FocusTarget::Main);
+                                eff.invalidate = true;
                             } else if p.is_file() {
-                                open_file_shell(&p);
+                                eff.open_shell = Some(p);
                             } else {
                                 st.status = format!("Path not found: {raw}");
-                                InvalidateRect(parent, ptr::null(), 0);
+                                eff.invalidate = true;
                             }
                         }
-                        return true;
+                        return (true, eff);
                     }
                     VK_ESCAPE => {
-                        sync_toolbar_edits(st);
-                        SetFocus(parent);
-                        return true;
+                        queue_toolbar_sync(st, &mut eff);
+                        eff.focus = Some(FocusTarget::Main);
+                        return (true, eff);
                     }
                     _ => {}
                 }
             } else if hwnd == st.filter_edit && vk == VK_ESCAPE {
                 let active = st.active_pane;
                 st.panes[active].set_filter("");
-                set_edit_text_quiet(st, st.filter_edit, "");
-                SetFocus(parent);
-                InvalidateRect(parent, ptr::null(), 0);
-                return true;
+                eff.set_texts.push((st.filter_edit, String::new()));
+                eff.focus = Some(FocusTarget::Main);
+                eff.invalidate = true;
+                return (true, eff);
             }
-            false
+            (false, eff)
         });
+        apply_effects(parent, eff);
         if handled {
             return 0;
         }
     }
 
-    let orig: WNDPROC = STATE.with(|c| {
-        std::mem::transmute(c.borrow().as_ref().map_or(0usize, |s| s.orig_edit_proc))
-    });
+    let orig: WNDPROC = std::mem::transmute(ORIG_EDIT_PROC.load(Ordering::Relaxed));
     CallWindowProcW(orig, hwnd, msg, wp, lp)
 }
 
 unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
-    STATE.with(|cell| {
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+
+    let eff = STATE.with(|cell| {
+        let mut eff = UiEffects::default();
         let mut borrow = cell.borrow_mut();
         let Some(st) = borrow.as_mut() else {
-            return;
+            return eff;
         };
 
         // 1. Toolbar buttons
@@ -948,19 +1058,19 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                 ToolbarAction::Back => {
                     if let Some(req) = st.panes[active].go_back() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
                 }
                 ToolbarAction::Forward => {
                     if let Some(req) = st.panes[active].go_forward() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
                 }
                 ToolbarAction::Up => {
                     if let Some(req) = st.panes[active].go_up() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
                 }
                 ToolbarAction::Refresh => {
@@ -969,28 +1079,24 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                 }
                 ToolbarAction::ToggleTree => {
                     st.tree.visible = !st.tree.visible;
-                    let mut rc: RECT = zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    layout_controls(st, rc);
+                    compute_layout(st, client, &mut eff);
                 }
                 ToolbarAction::Layout(mode) => {
                     st.layout = mode;
                     st.cfg.pane_count = mode.count() as u8;
                     let _ = st.cfg.save();
                     if st.active_pane >= mode.count() {
-                        switch_active_pane(st, mode.count() - 1);
+                        switch_active_pane(st, mode.count() - 1, client, &mut eff);
                     }
-                    let mut rc: RECT = zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    layout_controls(st, rc);
+                    compute_layout(st, client, &mut eff);
                 }
                 ToolbarAction::Overlay(okind) => {
-                    open_overlay(st, okind);
-                    return;
+                    open_overlay(st, okind, client, &mut eff);
+                    return eff;
                 }
             }
-            InvalidateRect(hwnd, ptr::null(), 0);
-            return;
+            eff.invalidate = true;
+            return eff;
         }
 
         // 2. Overlay hits (highest priority inside active pane)
@@ -999,33 +1105,29 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                 match oh.action {
                     OverlayAction::Close => {
                         let _ = st.overlay.close_on_escape();
-                        let mut rc: RECT = zeroed();
-                        GetClientRect(hwnd, &mut rc);
-                        layout_controls(st, rc);
-                        SetFocus(hwnd);
+                        compute_layout(st, client, &mut eff);
+                        eff.focus = Some(FocusTarget::Main);
                     }
                     OverlayAction::XFindSelect(idx) => {
-                        activate_xfind_hit(st, idx);
-                        return;
+                        activate_xfind_hit(st, idx, client, &mut eff);
+                        return eff;
                     }
                     OverlayAction::DiskMapUp => {
                         if let Some(parent) = st.overlay.disk_root.parent().map(Path::to_path_buf) {
                             let active = st.active_pane;
-                            navigate_pane(st, active, parent.clone());
+                            navigate_pane(st, active, parent.clone(), &mut eff);
                             st.overlay_workers.request_diskmap(&mut st.overlay, parent, hwnd as isize);
                         }
                     }
                     OverlayAction::DiskMapClick(path, is_dir) => {
                         let active = st.active_pane;
                         if is_dir {
-                            navigate_pane(st, active, path.clone());
+                            navigate_pane(st, active, path.clone(), &mut eff);
                             st.overlay_workers.request_diskmap(&mut st.overlay, path, hwnd as isize);
                         } else {
                             st.panes[active].select_by_path(&path);
                             st.overlay.kind = OverlayKind::None;
-                            let mut rc: RECT = zeroed();
-                            GetClientRect(hwnd, &mut rc);
-                            layout_controls(st, rc);
+                            compute_layout(st, client, &mut eff);
                         }
                     }
                     OverlayAction::ZipPackSelected => {
@@ -1146,14 +1248,13 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                         }
                     }
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return;
+                eff.invalidate = true;
+                return eff;
             }
-            // Clicking inside overlay card background shouldn't click through to rows behind it
             if let Some(&arc) = st.pane_rects.get(st.active_pane) {
                 let card = overlays::overlay_card_rect(hwnd, arc);
                 if pt_in_rect(&card, pt) {
-                    return;
+                    return eff;
                 }
             }
         }
@@ -1170,17 +1271,17 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                     st.tree.selected = Some(th.node_id);
                     let path = st.tree.nodes[th.node_id].path.clone();
                     let active = st.active_pane;
-                    navigate_pane(st, active, path);
-                    SetFocus(hwnd);
+                    navigate_pane(st, active, path, &mut eff);
+                    eff.focus = Some(FocusTarget::Main);
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
+                eff.invalidate = true;
             }
-            return;
+            return eff;
         }
 
         // 4. Pane clicks
         if let Some(ph) = st.pane_hits.iter().rfind(|h| pt_in_rect(&h.rect, pt)).copied() {
-            switch_active_pane(st, ph.pane_idx);
+            switch_active_pane(st, ph.pane_idx, client, &mut eff);
             match ph.kind {
                 PaneHitKind::Activate => {}
                 PaneHitKind::SortCol(col) => {
@@ -1197,14 +1298,18 @@ unsafe fn handle_click(hwnd: HWND, pt: POINT, dbl_click: bool) {
                         st.panes[ph.pane_idx].select_single(vis_idx);
                     }
                     if dbl_click {
-                        open_pane_cursor_item(st, ph.pane_idx);
+                        open_pane_cursor_item(st, ph.pane_idx, &mut eff);
                     }
                 }
             }
-            SetFocus(hwnd);
-            InvalidateRect(hwnd, ptr::null(), 0);
+            if eff.focus.is_none() {
+                eff.focus = Some(FocusTarget::Main);
+            }
+            eff.invalidate = true;
         }
+        eff
     });
+    apply_effects(hwnd, eff);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1218,12 +1323,68 @@ unsafe extern "system" fn wnd_proc(
         WM_SIZE => {
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
-            STATE.with(|cell| {
+            let eff = STATE.with(|cell| {
+                let mut eff = UiEffects::default();
                 if let Some(st) = cell.borrow_mut().as_mut() {
-                    layout_controls(st, rc);
+                    compute_layout(st, rc, &mut eff);
+                    eff.invalidate = true;
                 }
+                eff
             });
-            InvalidateRect(hwnd, ptr::null(), 0);
+            apply_effects(hwnd, eff);
+            0
+        }
+        WM_DPICHANGED => {
+            if lp != 0 {
+                let suggested = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let face = to_wide("Segoe UI");
+            let new_font = CreateFontW(
+                -dpi_scale(hwnd, 12),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_SWISS) as u32,
+                face.as_ptr(),
+            ) as isize;
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let (old_font, eff) = STATE.with(|cell| {
+                let mut eff = UiEffects::default();
+                let mut old_f = 0isize;
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    old_f = st.edit_font;
+                    st.edit_font = new_font;
+                    eff.set_font = Some((
+                        new_font,
+                        [st.addr_edit, st.filter_edit, st.overlay_edit, st.rename_edit],
+                    ));
+                    compute_layout(st, rc, &mut eff);
+                    eff.invalidate = true;
+                }
+                (old_f, eff)
+            });
+            apply_effects(hwnd, eff);
+            if old_font != 0 {
+                DeleteObject(old_font as _);
+            }
             0
         }
         WM_PAINT => {
@@ -1255,28 +1416,27 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as usize;
             let code = ((wp >> 16) & 0xFFFF) as u16;
-            if code == EN_CHANGE as u16 {
-                STATE.with(|cell| {
+            if code == EN_CHANGE as u16 && !SUPPRESS_EDIT_EVENTS.load(Ordering::SeqCst) {
+                let txt = read_edit_text(lp as HWND);
+                let eff = STATE.with(|cell| {
+                    let mut eff = UiEffects::default();
                     let mut borrow = cell.borrow_mut();
                     let Some(st) = borrow.as_mut() else {
-                        return;
+                        return eff;
                     };
-                    if st.suppress_edit_events {
-                        return;
-                    }
                     if id == IDC_FILTER_EDIT {
-                        let txt = read_edit_text(st.filter_edit);
                         let active = st.active_pane;
                         st.panes[active].set_filter(&txt);
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        eff.invalidate = true;
                     } else if id == IDC_OVERLAY_EDIT && st.overlay.kind == OverlayKind::XFind {
-                        let txt = read_edit_text(st.overlay_edit);
                         let root = st.panes[st.active_pane].path.clone();
                         st.overlay_workers
                             .request_xfind(&mut st.overlay, root, txt, hwnd as isize);
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        eff.invalidate = true;
                     }
+                    eff
                 });
+                apply_effects(hwnd, eff);
             }
             0
         }
@@ -1392,67 +1552,66 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let alt = GetKeyState(VK_MENU as i32) < 0;
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
 
-            STATE.with(|cell| {
+            let eff = STATE.with(|cell| {
+                let mut eff = UiEffects::default();
                 let mut borrow = cell.borrow_mut();
                 let Some(st) = borrow.as_mut() else {
-                    return;
+                    return eff;
                 };
                 let active = st.active_pane;
 
                 if vk == VK_ESCAPE {
                     if st.rename.is_some() {
-                        cancel_rename(st);
-                        return;
+                        cancel_rename(st, &mut eff);
+                        return eff;
                     }
                     if st.overlay.close_on_escape() {
-                        let mut rc: RECT = zeroed();
-                        GetClientRect(hwnd, &mut rc);
-                        layout_controls(st, rc);
-                        SetFocus(hwnd);
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        compute_layout(st, client, &mut eff);
+                        eff.focus = Some(FocusTarget::Main);
+                        eff.invalidate = true;
                     }
-                    return;
+                    return eff;
                 }
 
                 if alt && vk == VK_LEFT {
                     if let Some(req) = st.panes[active].go_back() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return;
+                    eff.invalidate = true;
+                    return eff;
                 }
                 if alt && vk == VK_RIGHT {
                     if let Some(req) = st.panes[active].go_forward() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return;
+                    eff.invalidate = true;
+                    return eff;
                 }
                 if (alt && vk == VK_UP) || vk == VK_BACK {
                     if let Some(req) = st.panes[active].go_up() {
                         st.pane_worker.request(req, hwnd as isize);
-                        sync_toolbar_edits(st);
+                        queue_toolbar_sync(st, &mut eff);
                     }
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return;
+                    eff.invalidate = true;
+                    return eff;
                 }
 
                 if ctrl && (vk == b'L' as u16) {
-                    SetFocus(st.addr_edit);
-                    SendMessageW(st.addr_edit, EM_SETSEL, 0, -1);
-                    return;
+                    eff.focus = Some(FocusTarget::Edit(st.addr_edit, true));
+                    return eff;
                 }
                 if ctrl && (vk == b'F' as u16) {
                     if shift {
-                        open_overlay(st, OverlayKind::XFind);
+                        open_overlay(st, OverlayKind::XFind, client, &mut eff);
                     } else {
-                        SetFocus(st.filter_edit);
-                        SendMessageW(st.filter_edit, EM_SETSEL, 0, -1);
+                        eff.focus = Some(FocusTarget::Edit(st.filter_edit, true));
                     }
-                    return;
+                    return eff;
                 }
                 if ctrl && (vk == b'C' as u16 || vk == b'X' as u16) {
                     let paths = st.panes[active].selected_paths();
@@ -1463,17 +1622,17 @@ unsafe extern "system" fn wnd_proc(
                             if is_cut { "Cut" } else { "Copied" },
                             paths.len()
                         );
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        eff.invalidate = true;
                     }
-                    return;
+                    return eff;
                 }
                 if ctrl && (vk == b'V' as u16) {
                     let dest = st.panes[active].path.clone();
                     if paste_clipboard_async(dest, active, hwnd as isize) {
                         st.status = "Pasting clipboard items...".into();
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        eff.invalidate = true;
                     }
-                    return;
+                    return eff;
                 }
 
                 match vk {
@@ -1482,8 +1641,8 @@ unsafe extern "system" fn wnd_proc(
                         st.pane_worker.request(req, hwnd as isize);
                     }
                     VK_F2 => {
-                        start_rename(st);
-                        return;
+                        start_rename(st, client, &mut eff);
+                        return eff;
                     }
                     VK_DELETE => {
                         let paths = st.panes[active].selected_paths();
@@ -1494,15 +1653,16 @@ unsafe extern "system" fn wnd_proc(
                     }
                     VK_RETURN => {
                         if st.overlay.kind == OverlayKind::XFind {
-                            activate_xfind_hit(st, st.overlay.xfind_selected);
-                            return;
+                            activate_xfind_hit(st, st.overlay.xfind_selected, client, &mut eff);
+                            return eff;
                         }
-                        open_pane_cursor_item(st, active);
+                        open_pane_cursor_item(st, active, &mut eff);
+                        return eff;
                     }
                     VK_TAB => {
                         if st.layout.count() > 1 {
                             let next = (active + 1) % st.layout.count();
-                            switch_active_pane(st, next);
+                            switch_active_pane(st, next, client, &mut eff);
                         }
                     }
                     VK_UP => {
@@ -1529,10 +1689,12 @@ unsafe extern "system" fn wnd_proc(
                         st.panes[active].move_cursor(isize::MAX / 2, shift);
                         ensure_cursor_visible(st, active);
                     }
-                    _ => return,
+                    _ => return eff,
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
+                eff.invalidate = true;
+                eff
             });
+            apply_effects(hwnd, eff);
             0
         }
         WM_APP_ICON_READY => {
@@ -1576,12 +1738,17 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_PANE_RELOAD => {
             let idx = (wp as usize).min(3);
+            let op_msg = take_last_file_op_status();
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
+                    if let Some(msg) = op_msg {
+                        st.status = msg;
+                    }
                     let req = st.panes[idx].refresh_req();
                     st.pane_worker.request(req, hwnd as isize);
                 }
             });
+            InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_APP_XFIND_READY => {
@@ -1626,15 +1793,20 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_INIT_OVERLAY => {
-            STATE.with(|c| {
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let eff = STATE.with(|c| {
+                let mut eff = UiEffects::default();
                 if let Some(st) = c.borrow_mut().as_mut() {
                     let kind = st.initial_overlay;
                     st.initial_overlay = OverlayKind::None;
                     if kind != OverlayKind::None {
-                        open_overlay(st, kind);
+                        open_overlay(st, kind, client, &mut eff);
                     }
                 }
+                eff
             });
+            apply_effects(hwnd, eff);
             0
         }
         WM_TIMER => {
@@ -1797,7 +1969,6 @@ fn main() {
             face.as_ptr(),
         ) as isize;
 
-        let mut orig_edit_proc = 0usize;
         for ed in [addr_edit, filter_edit, overlay_edit, rename_edit] {
             if !ed.is_null() {
                 SendMessageW(ed, 0x0030 /* WM_SETFONT */, edit_font as WPARAM, 1);
@@ -1806,8 +1977,8 @@ fn main() {
                     GWLP_WNDPROC,
                     edit_sub_proc as *const () as usize as isize,
                 );
-                if orig_edit_proc == 0 {
-                    orig_edit_proc = prev as usize;
+                if ORIG_EDIT_PROC.load(Ordering::Relaxed) == 0 {
+                    ORIG_EDIT_PROC.store(prev as usize, Ordering::Relaxed);
                 }
             }
         }
@@ -1846,10 +2017,8 @@ fn main() {
             filter_edit,
             overlay_edit,
             rename_edit,
-            orig_edit_proc,
             edit_font,
             edit_brush: (0, 0),
-            suppress_edit_events: false,
             rename: None,
             status: "OmniShell Explorer Ready · F2 Rename · Del Recycle · Ctrl+C/X/V · Esc Close Overlay".into(),
             hovered_pt: None,
@@ -1863,15 +2032,17 @@ fn main() {
             initial_overlay: cli.initial_overlay,
             initial_zip_file,
         };
-        sync_toolbar_edits(&mut st);
+        let mut eff = UiEffects::default();
+        queue_toolbar_sync(&st, &mut eff);
 
         let mut rc: RECT = zeroed();
         GetClientRect(hwnd, &mut rc);
-        layout_controls(&mut st, rc);
+        compute_layout(&mut st, rc, &mut eff);
 
         STATE.with(|c| {
             *c.borrow_mut() = Some(st);
         });
+        apply_effects(hwnd, eff);
 
         if cli.initial_overlay != OverlayKind::None {
             PostMessageW(hwnd, WM_APP_INIT_OVERLAY, 0, 0);

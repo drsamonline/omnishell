@@ -191,9 +191,8 @@ fn icon_worker(req_rx: Receiver<IconReq>, resp_tx: Sender<IconResp>) {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-    unsafe {
-        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-    }
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let com_init = hr == 0 || hr == 1;
 
     while let Ok(req) = req_rx.recv() {
         let hicon = unsafe {
@@ -243,8 +242,10 @@ fn icon_worker(req_rx: Receiver<IconReq>, resp_tx: Sender<IconResp>) {
         }
     }
 
-    unsafe {
-        CoUninitialize();
+    if com_init {
+        unsafe {
+            CoUninitialize();
+        }
     }
 }
 
