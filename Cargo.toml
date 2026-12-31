@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/omnishell-core", "crates/omnishell-ui", "crates/omnishell-tray", "crates/omnishell-search", "crates/omnishell-panic", "crates/omnishell-launcher", "crates/omnishell-files"]
+members = [".", "crates/omnishell-core", "crates/omnishell-ui", "crates/omnishell-tray", "crates/omnishell-search", "crates/omnishell-panic", "crates/omnishell-launcher", "crates/omnishell-files", "crates/omnishell-taskmgr", "crates/omnishell-notepad", "crates/omnishell-calc", "crates/omnishell-swazz"]
 
 [package]
 name = "omnishell"
@@ -17,16 +17,8 @@ name = "omnishell"
 path = "src/main.rs"
 
 [[bin]]
-name = "omnishell-taskmgr"
-path = "src/bin/omnishell-taskmgr.rs"
-
-[[bin]]
 name = "omnishell-winmgr"
 path = "src/bin/omnishell-winmgr.rs"
-
-[[bin]]
-name = "omnishell-tools"
-path = "src/bin/omnishell-tools.rs"
 
 [dependencies]
 omnishell-core = { path = "crates/omnishell-core" }

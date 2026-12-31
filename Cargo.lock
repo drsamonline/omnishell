@@ -1520,6 +1520,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnishell-calc"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "omnishell-core"
 version = "0.2.0"
 dependencies = [
@@ -1552,6 +1561,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnishell-notepad"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "omnishell-panic"
 version = "0.2.0"
 dependencies = [
@@ -1567,6 +1585,27 @@ dependencies = [
  "omnishell-core",
  "omnishell-ui",
  "walkdir",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "omnishell-swazz"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "sha2",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "omnishell-taskmgr"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "serde",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 
