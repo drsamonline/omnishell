@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/omnishell-core", "crates/omnishell-ui", "crates/omnishell-tray", "crates/omnishell-search", "crates/omnishell-panic"]
+members = [".", "crates/omnishell-core", "crates/omnishell-ui", "crates/omnishell-tray", "crates/omnishell-search", "crates/omnishell-panic", "crates/omnishell-launcher"]
 
 [package]
 name = "omnishell"

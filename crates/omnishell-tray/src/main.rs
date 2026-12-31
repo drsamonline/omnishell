@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, VK_F15,
+    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F15,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HWND_NOTOPMOST,
     HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_USER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -125,6 +125,23 @@ fn spawn_tool_if_enabled(enabled: bool, tool_name: &str) {
     if path.exists() {
         let _ = std::process::Command::new(path).spawn();
     }
+}
+
+fn launch_or_activate_launcher(cfg: &OmniConfig) {
+    if !cfg.features.launcher {
+        return;
+    }
+    unsafe {
+        let cls = to_wide("OmniLauncherCls");
+        let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if !existing.is_null() {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            PostMessageW(existing, WM_APP + 3, 0, 0);
+            return;
+        }
+    }
+    spawn_tool_if_enabled(true, "omnishell-launcher");
 }
 
 fn sync_panic_widget(cfg: &OmniConfig) {
@@ -715,7 +732,10 @@ unsafe extern "system" fn tray_proc(
                         toggle_roll(fg as isize);
                     }
                 }
-                HK_SEARCH => spawn_tool_if_enabled(cfg.features.launcher, "omnishell-launcher"),
+                HK_SEARCH => {
+                    let fresh_cfg = OmniConfig::load();
+                    launch_or_activate_launcher(&fresh_cfg);
+                }
                 HK_TASKMGR => spawn_tool_if_enabled(cfg.features.taskmgr, "omnishell-taskmgr"),
                 HK_FILES => spawn_tool_if_enabled(cfg.features.files, "omnishell-files"),
                 HK_WINMGR => spawn_tool_if_enabled(cfg.features.winmgr, "omnishell-winmgr"),
@@ -732,7 +752,7 @@ unsafe extern "system" fn tray_proc(
             });
             match wp & 0xFFFF {
                 ID_OPEN => spawn_hub(),
-                ID_LAUNCHER => spawn_tool_if_enabled(cfg.features.launcher, "omnishell-launcher"),
+                ID_LAUNCHER => launch_or_activate_launcher(&cfg),
                 ID_TASKMGR => spawn_tool_if_enabled(cfg.features.taskmgr, "omnishell-taskmgr"),
                 ID_FILES => spawn_tool_if_enabled(cfg.features.files, "omnishell-files"),
                 ID_WINMGR => spawn_tool_if_enabled(cfg.features.winmgr, "omnishell-winmgr"),
@@ -998,7 +1018,7 @@ fn main() {
         RegisterHotKey(hwnd, HK_PANIC, MOD_CONTROL | MOD_ALT, 0x50);
         RegisterHotKey(hwnd, HK_PIN, MOD_CONTROL | MOD_ALT, 0x54);
         RegisterHotKey(hwnd, HK_ROLL, MOD_CONTROL | MOD_ALT, 0x52);
-        RegisterHotKey(hwnd, HK_SEARCH, MOD_CONTROL | MOD_ALT, 0x20);
+        RegisterHotKey(hwnd, HK_SEARCH, MOD_ALT | MOD_NOREPEAT, 0x20);
         RegisterHotKey(hwnd, HK_TASKMGR, MOD_CONTROL | MOD_ALT, 0x4D);
         RegisterHotKey(hwnd, HK_FILES, MOD_CONTROL | MOD_ALT, 0x45);
         RegisterHotKey(hwnd, HK_WINMGR, MOD_CONTROL | MOD_ALT, 0x57);

@@ -1531,6 +1531,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnishell-launcher"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "walkdir",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "omnishell-panic"
 version = "0.2.0"
 dependencies = [
@@ -1543,6 +1553,9 @@ dependencies = [
 name = "omnishell-search"
 version = "0.3.0"
 dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "walkdir",
  "windows-sys 0.59.0",
 ]
 
