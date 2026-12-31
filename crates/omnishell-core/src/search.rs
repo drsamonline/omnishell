@@ -89,7 +89,8 @@ mod tests {
     use super::*;
     #[test]
     fn test_find_files() {
-        let hits = find_files(Path::new("src"), "calc.rs", 20);
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let hits = find_files(&src_dir, "calc.rs", 20);
         assert!(hits.iter().any(|h| h.path.ends_with("calc.rs")));
     }
 }

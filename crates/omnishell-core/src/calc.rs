@@ -35,7 +35,8 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
                 i += 1;
             }
-            let num: f64 = s[start..i].parse().map_err(|_| "Invalid number".to_string())?;
+            let num_str: String = chars[start..i].iter().collect();
+            let num: f64 = num_str.parse().map_err(|_| "Invalid number".to_string())?;
             out.push(Tok::Num(num));
             continue;
         }
@@ -131,5 +132,12 @@ mod tests {
         assert_eq!(eval_expr("(10 + 5) / 3").unwrap(), 5.0);
         assert_eq!(eval_expr("2^10").unwrap(), 1024.0);
         assert!(eval_expr("1/0").is_err());
+    }
+
+    #[test]
+    fn test_calc_multibyte_utf8() {
+        assert!(eval_expr("é+2").is_err());
+        assert!(eval_expr("2+é").is_err());
+        assert!(eval_expr("10.5€").is_err());
     }
 }

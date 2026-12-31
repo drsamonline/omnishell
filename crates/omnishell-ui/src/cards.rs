@@ -1,3 +1,4 @@
+use crate::dpi::dpi_scale_for_dpi;
 use crate::icons::{draw_icon_glyph, IconKind};
 use crate::theme::ThemePalette;
 use crate::window::to_wide;
@@ -6,13 +7,20 @@ use crate::window::to_wide;
 use windows_sys::Win32::Foundation::RECT;
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, GetDeviceCaps,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HDC, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HDC, LOGPIXELSX, OUT_DEFAULT_PRECIS, PS_SOLID,
+    TRANSPARENT,
 };
 
-/// Draw a card with rounded background, border, left accent stripe, bold title, and 1-line description.
+#[cfg(windows)]
+fn hdc_dpi(hdc: HDC) -> u32 {
+    let d = unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) };
+    if d <= 0 { 96 } else { d as u32 }
+}
+
+/// Draw a card with DPI-scaled rounded background, border, left accent stripe, bold title, and 1-line description.
 #[cfg(windows)]
 pub fn draw_card(
     hdc: HDC,
@@ -23,7 +31,10 @@ pub fn draw_card(
     palette: &ThemePalette,
 ) {
     unsafe {
-        let radius = if palette.id == "win98" || palette.id == "terminal" { 4 } else { 12 };
+        let dpi = hdc_dpi(hdc);
+        let s = |px: i32| dpi_scale_for_dpi(px, dpi);
+        let radius = if palette.id == "win98" || palette.id == "terminal" { s(4) } else { s(12) };
+
         let bg_brush = CreateSolidBrush(palette.card);
         let border_pen = CreatePen(PS_SOLID, 1, palette.border);
         let old_brush = SelectObject(hdc, bg_brush);
@@ -39,14 +50,15 @@ pub fn draw_card(
         let stripe_pen = CreatePen(PS_SOLID, 1, accent);
         let ob = SelectObject(hdc, stripe_brush);
         let op = SelectObject(hdc, stripe_pen);
+        let pad_v = s(6);
         let stripe_r = RECT {
             left: rect.left + 1,
-            top: rect.top + 6,
-            right: (rect.left + 4).min(rect.right - 1),
-            bottom: (rect.bottom - 6).max(rect.top + 7),
+            top: rect.top + pad_v,
+            right: (rect.left + s(4)).min(rect.right - 1),
+            bottom: (rect.bottom - pad_v).max(rect.top + pad_v + 1),
         };
         if stripe_r.bottom > stripe_r.top && stripe_r.right > stripe_r.left {
-            RoundRect(hdc, stripe_r.left, stripe_r.top, stripe_r.right, stripe_r.bottom, 2, 2);
+            RoundRect(hdc, stripe_r.left, stripe_r.top, stripe_r.right, stripe_r.bottom, s(2), s(2));
         }
         SelectObject(hdc, ob);
         SelectObject(hdc, op);
@@ -55,19 +67,20 @@ pub fn draw_card(
 
         let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
         let face = to_wide("Segoe UI");
+        let pad_h = s(12);
 
         let title_font = CreateFontW(
-            -15, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+            -s(15), 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
             (DEFAULT_PITCH | FF_SWISS) as u32, face.as_ptr(),
         );
         let old_font = SelectObject(hdc, title_font);
         SetTextColor(hdc, palette.text);
         let mut title_rect = RECT {
-            left: rect.left + 12,
-            top: rect.top + 8,
-            right: rect.right - 12,
-            bottom: rect.top + 30,
+            left: rect.left + pad_h,
+            top: rect.top + s(8),
+            right: rect.right - pad_h,
+            bottom: rect.top + s(30),
         };
         let title_w = to_wide(title);
         DrawTextW(
@@ -82,17 +95,17 @@ pub fn draw_card(
 
         if !desc.is_empty() {
             let desc_font = CreateFontW(
-                -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                -s(12), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
                 OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
                 (DEFAULT_PITCH | FF_SWISS) as u32, face.as_ptr(),
             );
             let of = SelectObject(hdc, desc_font);
             SetTextColor(hdc, palette.muted);
             let mut desc_rect = RECT {
-                left: rect.left + 12,
-                top: rect.top + 32,
-                right: rect.right - 12,
-                bottom: rect.bottom - 8,
+                left: rect.left + pad_h,
+                top: rect.top + s(32),
+                right: rect.right - pad_h,
+                bottom: rect.bottom - s(8),
             };
             let desc_w = to_wide(desc);
             DrawTextW(
@@ -114,7 +127,8 @@ pub fn draw_card(
 #[cfg(windows)]
 pub fn draw_toggle_pill(hdc: HDC, rect: RECT, on: bool, palette: &ThemePalette) {
     unsafe {
-        let h = (rect.bottom - rect.top).max(12);
+        let dpi = hdc_dpi(hdc);
+        let h = (rect.bottom - rect.top).max(dpi_scale_for_dpi(12, dpi));
         let track_color = if on { palette.ok } else { palette.border };
         let track_brush = CreateSolidBrush(track_color);
         let track_pen = CreatePen(PS_SOLID, 1, track_color);
@@ -126,7 +140,7 @@ pub fn draw_toggle_pill(hdc: HDC, rect: RECT, on: bool, palette: &ThemePalette) 
         DeleteObject(track_brush);
         DeleteObject(track_pen);
 
-        let pad = 3.min(h / 4);
+        let pad = dpi_scale_for_dpi(3, dpi).min(h / 4);
         let knob_d = (h - pad * 2).max(6);
         let knob_left = if on {
             rect.right - pad - knob_d
@@ -158,7 +172,12 @@ pub fn draw_icon_btn(
     palette: &ThemePalette,
 ) {
     unsafe {
-        let radius = if palette.id == "win98" || palette.id == "terminal" { 3 } else { 8 };
+        let dpi = hdc_dpi(hdc);
+        let radius = if palette.id == "win98" || palette.id == "terminal" {
+            dpi_scale_for_dpi(3, dpi)
+        } else {
+            dpi_scale_for_dpi(8, dpi)
+        };
         let fill = if active {
             palette.accent
         } else if hovered {

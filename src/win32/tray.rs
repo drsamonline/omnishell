@@ -2,12 +2,8 @@ use crate::core::config::OmniConfig;
 use crate::win32::{audio, display, power, window_mgr};
 
 fn spawn_sibling(name: &str) {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let p = dir.join(name);
-            let _ = std::process::Command::new(if p.exists() { p } else { name.into() }).spawn();
-        }
-    }
+    let path = OmniConfig::tools_exe_path(name);
+    let _ = std::process::Command::new(if path.exists() { path } else { name.into() }).spawn();
 }
 
 /// Background Tray Worker (`--tray` mode):

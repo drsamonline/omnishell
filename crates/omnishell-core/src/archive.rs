@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::io::{Read, Write};
 use std::path::Path;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
@@ -38,13 +37,13 @@ pub fn pack_zip(src_path: &Path, dst_zip: &Path) -> Result<usize, String> {
         let p = entry.path();
         let rel = p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/");
         if entry.file_type().is_dir() {
-            let _ = zw.add_directory(&rel, opts);
+            if !rel.is_empty() {
+                zw.add_directory(&rel, opts).map_err(|e| e.to_string())?;
+            }
         } else if entry.file_type().is_file() {
             zw.start_file(&rel, opts).map_err(|e| e.to_string())?;
             let mut rf = File::open(p).map_err(|e| e.to_string())?;
-            let mut buf = Vec::new();
-            rf.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            zw.write_all(&buf).map_err(|e| e.to_string())?;
+            std::io::copy(&mut rf, &mut zw).map_err(|e| e.to_string())?;
             count += 1;
         }
     }

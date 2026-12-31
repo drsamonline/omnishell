@@ -6,28 +6,6 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Resolve `<exe_dir>\tools\<name>.exe`, falling back to `<exe_dir>\<name>.exe`.
-pub fn tools_exe_path(name: &str) -> std::path::PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let file_name = if name.to_ascii_lowercase().ends_with(".exe") {
-        name.to_string()
-    } else {
-        format!("{name}.exe")
-    };
-    let in_tools = exe_dir.join("tools").join(&file_name);
-    if in_tools.exists() {
-        return in_tools;
-    }
-    let in_root = exe_dir.join(&file_name);
-    if in_root.exists() {
-        return in_root;
-    }
-    in_tools
-}
-
 #[cfg(windows)]
 pub fn init_win32_app() {
     use windows_sys::Win32::UI::Controls::{

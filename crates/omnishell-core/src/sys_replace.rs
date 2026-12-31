@@ -8,6 +8,15 @@ pub fn set_boot_autostart(enable: bool) -> Result<(), String> {
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
         KEY_SET_VALUE, REG_SZ,
     };
+
+    let tray_exe = OmniConfig::tools_exe_path("omnishell-tray");
+    if enable && !tray_exe.exists() {
+        return Err(format!(
+            "Refusing boot autostart: tray binary not found at {}",
+            tray_exe.display()
+        ));
+    }
+
     let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
         .encode_utf16()
         .collect();
@@ -18,7 +27,6 @@ pub fn set_boot_autostart(enable: bool) -> Result<(), String> {
             return Err("Failed to open HKCU Run key".into());
         }
         let rc = if enable {
-            let tray_exe = OmniConfig::tools_exe_path("omnishell-tray");
             let cmd = format!("\"{}\"\0", tray_exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().collect();
             RegSetValueExW(
@@ -53,6 +61,48 @@ fn ifeo_tool_name(target_exe: &str) -> String {
     format!("omnishell-{stem}")
 }
 
+#[cfg(windows)]
+unsafe fn query_reg_sz_aligned(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+
+    let mut buf: Vec<u16> = vec![0u16; 512];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let mut kind = 0u32;
+    let mut q = RegQueryValueExW(
+        hkey,
+        name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut kind,
+        buf.as_mut_ptr() as *mut u8,
+        &mut byte_len,
+    );
+    if q == ERROR_MORE_DATA {
+        buf.resize((byte_len as usize + 1) / 2, 0);
+        byte_len = (buf.len() * 2) as u32;
+        q = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+    }
+    if q != 0 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..u16_len])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
 /// Reversible Image File Execution Options (IFEO) replacement for system tools (e.g. taskmgr.exe, notepad.exe, calc.exe, regedit.exe).
 /// Validates that `tools\omnishell-<tool>.exe` exists before writing to HKLM.
 /// Note: writing to HKLM requires Administrator privileges; returns a clear message if not elevated.
@@ -63,8 +113,8 @@ pub fn set_ifeo_replace(
     backups: &mut HashMap<String, Option<String>>,
 ) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY_LOCAL_MACHINE,
+        KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     let tool_exe = OmniConfig::tools_exe_path(&ifeo_tool_name(target_exe));
@@ -99,26 +149,11 @@ pub fn set_ifeo_replace(
         }
 
         if enable {
-            if !backups.contains_key(target_exe) {
-                let mut buf = [0u8; 1024];
-                let mut len = 1024u32;
-                let mut kind = 0u32;
-                let q = RegQueryValueExW(
-                    hkey,
-                    dbg_name.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    buf.as_mut_ptr(),
-                    &mut len,
-                );
-                let prev = if q == 0 {
-                    let sl = std::slice::from_raw_parts(buf.as_ptr() as *const u16, (len as usize) / 2);
-                    Some(String::from_utf16_lossy(sl).trim_end_matches('\0').to_string())
-                } else {
-                    None
-                };
-                backups.insert(target_exe.to_string(), prev);
-            }
+            let pending_backup = if !backups.contains_key(target_exe) {
+                Some(query_reg_sz_aligned(hkey, &dbg_name))
+            } else {
+                None
+            };
             let cmd = format!("\"{}\"\0", tool_exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().collect();
             let wrc = RegSetValueExW(
@@ -133,22 +168,29 @@ pub fn set_ifeo_replace(
             if wrc != 0 {
                 return Err(format!("Failed to write IFEO Debugger (err {wrc})"));
             }
+            if let Some(prev) = pending_backup {
+                backups.insert(target_exe.to_string(), prev);
+            }
         } else {
-            let prev = backups.remove(target_exe).flatten();
-            if let Some(old_val) = prev {
+            let op_rc = if let Some(Some(old_val)) = backups.get(target_exe) {
                 let wide: Vec<u16> = format!("{old_val}\0").encode_utf16().collect();
-                let _ = RegSetValueExW(
+                RegSetValueExW(
                     hkey,
                     dbg_name.as_ptr(),
                     0,
                     REG_SZ,
                     wide.as_ptr() as *const u8,
                     (wide.len() * 2) as u32,
-                );
+                )
             } else {
-                let _ = RegDeleteValueW(hkey, dbg_name.as_ptr());
-            }
+                let r = RegDeleteValueW(hkey, dbg_name.as_ptr());
+                if r == 2 { 0 } else { r }
+            };
             RegCloseKey(hkey);
+            if op_rc != 0 {
+                return Err(format!("Failed to restore IFEO Debugger for {target_exe} (err {op_rc})"));
+            }
+            backups.remove(target_exe);
         }
         Ok(())
     }
@@ -174,14 +216,99 @@ fn context_menu_spec(entry_id: &str) -> Result<(&'static str, &'static str, &'st
     }
 }
 
-/// Reversible HKCU Shell Context Menu integration for `Directory\shell\OmniShell_<entry_id>`
-/// and `Directory\Background\shell\OmniShell_<entry_id>`.
 #[cfg(windows)]
-pub fn set_context_menu(entry_id: &str, enable: bool) -> Result<(), String> {
+unsafe fn write_context_menu_root(
+    base_sub: &str,
+    label_val: &str,
+    icon_val: &str,
+    cmd_val: &str,
+) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CURRENT_USER,
         KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+
+    let sub_w: Vec<u16> = format!("{base_sub}\0").encode_utf16().collect();
+    let mut hkey = std::ptr::null_mut();
+    let rc = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        sub_w.as_ptr(),
+        0,
+        std::ptr::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut hkey,
+        std::ptr::null_mut(),
+    );
+    if rc != 0 {
+        return Err(format!("Failed to create context menu key {base_sub} (err {rc})"));
+    }
+
+    let lbl_w: Vec<u16> = label_val.encode_utf16().collect();
+    let lrc = RegSetValueExW(
+        hkey,
+        std::ptr::null(),
+        0,
+        REG_SZ,
+        lbl_w.as_ptr() as *const u8,
+        (lbl_w.len() * 2) as u32,
+    );
+    let icon_name: Vec<u16> = "Icon\0".encode_utf16().collect();
+    let icon_w: Vec<u16> = icon_val.encode_utf16().collect();
+    let irc = RegSetValueExW(
+        hkey,
+        icon_name.as_ptr(),
+        0,
+        REG_SZ,
+        icon_w.as_ptr() as *const u8,
+        (icon_w.len() * 2) as u32,
+    );
+    RegCloseKey(hkey);
+    if lrc != 0 || irc != 0 {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        return Err(format!("Failed to write context menu values for {base_sub} (err {lrc}/{irc})"));
+    }
+
+    let cmd_sub_w: Vec<u16> = format!("{base_sub}\\command\0").encode_utf16().collect();
+    let mut hcmd = std::ptr::null_mut();
+    let crc = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        cmd_sub_w.as_ptr(),
+        0,
+        std::ptr::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut hcmd,
+        std::ptr::null_mut(),
+    );
+    if crc != 0 {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        return Err(format!("Failed to create command key {base_sub}\\command (err {crc})"));
+    }
+    let cmd_w: Vec<u16> = cmd_val.encode_utf16().collect();
+    let wrc = RegSetValueExW(
+        hcmd,
+        std::ptr::null(),
+        0,
+        REG_SZ,
+        cmd_w.as_ptr() as *const u8,
+        (cmd_w.len() * 2) as u32,
+    );
+    RegCloseKey(hcmd);
+    if wrc != 0 {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        return Err(format!("Failed to write command value for {base_sub} (err {wrc})"));
+    }
+    Ok(())
+}
+
+/// Reversible HKCU Shell Context Menu integration for `Directory\shell\OmniShell_<entry_id>`
+/// and `Directory\Background\shell\OmniShell_<entry_id>`.
+#[cfg(windows)]
+pub fn set_context_menu(entry_id: &str, enable: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
 
     let (label, exe_name, args) = context_menu_spec(entry_id)?;
     let tool_exe = OmniConfig::tools_exe_path(exe_name);
@@ -195,75 +322,20 @@ pub fn set_context_menu(entry_id: &str, enable: bool) -> Result<(), String> {
     ];
 
     unsafe {
-        for base_sub in &roots {
-            if enable {
-                let sub_w: Vec<u16> = format!("{base_sub}\0").encode_utf16().collect();
-                let mut hkey = std::ptr::null_mut();
-                let rc = RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    sub_w.as_ptr(),
-                    0,
-                    std::ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_WRITE,
-                    std::ptr::null(),
-                    &mut hkey,
-                    std::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("Failed to create context menu key {base_sub} (err {rc})"));
+        if enable {
+            let mut created: Vec<&str> = Vec::with_capacity(roots.len());
+            for base_sub in &roots {
+                if let Err(err) = write_context_menu_root(base_sub, &label_val, &icon_val, &cmd_val) {
+                    for prev in created {
+                        let prev_w: Vec<u16> = format!("{prev}\0").encode_utf16().collect();
+                        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, prev_w.as_ptr());
+                    }
+                    return Err(err);
                 }
-                let lbl_w: Vec<u16> = label_val.encode_utf16().collect();
-                let _ = RegSetValueExW(
-                    hkey,
-                    std::ptr::null(),
-                    0,
-                    REG_SZ,
-                    lbl_w.as_ptr() as *const u8,
-                    (lbl_w.len() * 2) as u32,
-                );
-                let icon_name: Vec<u16> = "Icon\0".encode_utf16().collect();
-                let icon_w: Vec<u16> = icon_val.encode_utf16().collect();
-                let _ = RegSetValueExW(
-                    hkey,
-                    icon_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    icon_w.as_ptr() as *const u8,
-                    (icon_w.len() * 2) as u32,
-                );
-                RegCloseKey(hkey);
-
-                let cmd_sub_w: Vec<u16> = format!("{base_sub}\\command\0").encode_utf16().collect();
-                let mut hcmd = std::ptr::null_mut();
-                let crc = RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    cmd_sub_w.as_ptr(),
-                    0,
-                    std::ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_WRITE,
-                    std::ptr::null(),
-                    &mut hcmd,
-                    std::ptr::null_mut(),
-                );
-                if crc != 0 {
-                    return Err(format!("Failed to create command key {base_sub}\\command (err {crc})"));
-                }
-                let cmd_w: Vec<u16> = cmd_val.encode_utf16().collect();
-                let wrc = RegSetValueExW(
-                    hcmd,
-                    std::ptr::null(),
-                    0,
-                    REG_SZ,
-                    cmd_w.as_ptr() as *const u8,
-                    (cmd_w.len() * 2) as u32,
-                );
-                RegCloseKey(hcmd);
-                if wrc != 0 {
-                    return Err(format!("Failed to write command value (err {wrc})"));
-                }
-            } else {
+                created.push(base_sub.as_str());
+            }
+        } else {
+            for base_sub in &roots {
                 let sub_w: Vec<u16> = format!("{base_sub}\0").encode_utf16().collect();
                 let rc = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
                 if rc != 0 && rc != 2 {
