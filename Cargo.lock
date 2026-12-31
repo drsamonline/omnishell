@@ -1531,6 +1531,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnishell-files"
+version = "0.2.0"
+dependencies = [
+ "omnishell-core",
+ "omnishell-ui",
+ "walkdir",
+ "windows-sys 0.59.0",
+ "zip",
+]
+
+[[package]]
 name = "omnishell-launcher"
 version = "0.2.0"
 dependencies = [

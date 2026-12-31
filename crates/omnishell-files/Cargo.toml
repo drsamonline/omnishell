@@ -1,0 +1,28 @@
+[package]
+name = "omnishell-files"
+version = "0.2.0"
+edition = "2021"
+description = "Pure-Win32 OmniShell Explorer: Open File Tree, 1/2/4-Pane virtual list, and floating X-Find, Disk Map, ZIP, and Folder Color overlays"
+
+[dependencies]
+omnishell-core = { path = "../omnishell-core" }
+omnishell-ui = { path = "../omnishell-ui" }
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
