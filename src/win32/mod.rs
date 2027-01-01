@@ -1,5 +1,4 @@
 pub mod audio;
-pub mod capture;
 pub mod desktops;
 pub mod display;
 pub mod hotkeys;

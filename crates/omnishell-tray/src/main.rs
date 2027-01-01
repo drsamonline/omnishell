@@ -53,6 +53,11 @@ const ID_CALC: usize = 1007;
 const ID_DISPLAY: usize = 1008;
 const ID_CAPTURE: usize = 1009;
 const ID_AUDIO: usize = 1010;
+const ID_WALLPAPER: usize = 1016;
+const ID_PHOTO: usize = 1017;
+const ID_WORKSPACES: usize = 1018;
+const ID_SWAZZ: usize = 1019;
+const ID_RADIAL: usize = 1020;
 const ID_OVERLAY: usize = 1011;
 const ID_EDGEFLIP: usize = 1012;
 const ID_AWAKE: usize = 1013;
@@ -66,6 +71,7 @@ const HK_SEARCH: i32 = 4;
 const HK_TASKMGR: i32 = 5;
 const HK_FILES: i32 = 6;
 const HK_WINMGR: i32 = 7;
+const HK_RADIAL: i32 = 8;
 
 const TIMER_TRACK: usize = 1;
 const TIMER_TRIM: usize = 2;
@@ -675,6 +681,21 @@ unsafe extern "system" fn tray_proc(
                 if cfg.features.audio {
                     add(ID_AUDIO, "Audio Switcher");
                 }
+                if cfg.features.wallpaper {
+                    add(ID_WALLPAPER, "Wallpaper Studio");
+                }
+                if cfg.features.photo {
+                    add(ID_PHOTO, "Photo Viewer");
+                }
+                if cfg.features.workspaces {
+                    add(ID_WORKSPACES, "Workspaces & Desktop");
+                }
+                if cfg.features.swazz {
+                    add(ID_SWAZZ, "Swazz Net Toolkit");
+                }
+                if cfg.features.radial {
+                    add(ID_RADIAL, "Radial Menu (Ctrl+Space)");
+                }
 
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                 add(ID_OVERLAY, "Toggle Titlebar Pin/Roll/3D/XRay Bar");
@@ -739,6 +760,7 @@ unsafe extern "system" fn tray_proc(
                 HK_TASKMGR => spawn_tool_if_enabled(cfg.features.taskmgr, "omnishell-taskmgr"),
                 HK_FILES => spawn_tool_if_enabled(cfg.features.files, "omnishell-files"),
                 HK_WINMGR => spawn_tool_if_enabled(cfg.features.winmgr, "omnishell-winmgr"),
+                HK_RADIAL => spawn_tool_if_enabled(cfg.features.radial, "omnishell-radial"),
                 _ => {}
             }
             0
@@ -761,6 +783,11 @@ unsafe extern "system" fn tray_proc(
                 ID_DISPLAY => spawn_tool_if_enabled(cfg.features.display, "omnishell-display"),
                 ID_CAPTURE => spawn_tool_if_enabled(cfg.features.capture, "omnishell-capture"),
                 ID_AUDIO => spawn_tool_if_enabled(cfg.features.audio, "omnishell-audio"),
+                ID_WALLPAPER => spawn_tool_if_enabled(cfg.features.wallpaper, "omnishell-wallpaper"),
+                ID_PHOTO => spawn_tool_if_enabled(cfg.features.photo, "omnishell-photo"),
+                ID_WORKSPACES => spawn_tool_if_enabled(cfg.features.workspaces, "omnishell-workspaces"),
+                ID_SWAZZ => spawn_tool_if_enabled(cfg.features.swazz, "omnishell-swazz"),
+                ID_RADIAL => spawn_tool_if_enabled(cfg.features.radial, "omnishell-radial"),
                 ID_OVERLAY => {
                     let ov = TRAY_STATE.with(|cell| {
                         let mut borrow = cell.borrow_mut();
@@ -1022,6 +1049,7 @@ fn main() {
         RegisterHotKey(hwnd, HK_TASKMGR, MOD_CONTROL | MOD_ALT, 0x4D);
         RegisterHotKey(hwnd, HK_FILES, MOD_CONTROL | MOD_ALT, 0x45);
         RegisterHotKey(hwnd, HK_WINMGR, MOD_CONTROL | MOD_ALT, 0x57);
+        RegisterHotKey(hwnd, HK_RADIAL, MOD_CONTROL | MOD_NOREPEAT, 0x20);
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -1048,7 +1076,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
         for id in [
-            HK_PANIC, HK_PIN, HK_ROLL, HK_SEARCH, HK_TASKMGR, HK_FILES, HK_WINMGR,
+            HK_PANIC, HK_PIN, HK_ROLL, HK_SEARCH, HK_TASKMGR, HK_FILES, HK_WINMGR, HK_RADIAL,
         ] {
             UnregisterHotKey(hwnd, id);
         }

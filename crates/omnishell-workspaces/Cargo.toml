@@ -1,0 +1,24 @@
+[package]
+name = "omnishell-workspaces"
+version = "0.2.0"
+edition = "2021"
+description = "Pure-Win32 Workspaces: Virtual Desktops, DesktopOK Icon Layout Save/Restore & Desktop Fences"
+
+[dependencies]
+omnishell-core = { path = "../omnishell-core" }
+omnishell-ui = { path = "../omnishell-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }

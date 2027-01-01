@@ -1,4 +1,4 @@
-use crate::core::config::OmniConfig;
+use omnishell_core::config::OmniConfig;
 use crate::win32::{audio, display, power, window_mgr};
 
 fn spawn_sibling(name: &str) {

@@ -1,4 +1,4 @@
-use crate::core::color_temp::build_gamma_ramp;
+use omnishell_core::color_temp::build_gamma_ramp;
 
 #[cfg(windows)]
 pub fn set_kelvin(kelvin: u32, brightness_pct: u8, invert: bool) -> bool {
