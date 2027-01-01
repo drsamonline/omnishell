@@ -53,7 +53,7 @@ pub fn setting_toggle_row(
     changed
 }
 
-/// Launch a sibling OmniShell binary (`omnishell-search.exe`, `omnishell-taskmgr.exe`, etc.)
+/// Launch a sibling OmniShell binary
 /// located next to the current executable.
 pub fn launch_sibling(bin_name: &str, extra_arg: Option<&str>) -> Result<(), String> {
     let cur = std::env::current_exe().map_err(|e| e.to_string())?;

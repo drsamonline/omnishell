@@ -11,9 +11,9 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, Rectangle, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{
@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F15,
+    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, VK_F15,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -34,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HWND_NOTOPMOST,
     HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_USER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -63,15 +63,9 @@ const ID_EDGEFLIP: usize = 1012;
 const ID_AWAKE: usize = 1013;
 const ID_PANIC: usize = 1014;
 const ID_EXIT: usize = 1015;
-
-const HK_PANIC: i32 = 1;
 const HK_PIN: i32 = 2;
 const HK_ROLL: i32 = 3;
-const HK_SEARCH: i32 = 4;
-const HK_TASKMGR: i32 = 5;
-const HK_FILES: i32 = 6;
-const HK_WINMGR: i32 = 7;
-const HK_RADIAL: i32 = 8;
+const HK_TRAY: i32 = 4;
 
 const TIMER_TRACK: usize = 1;
 const TIMER_TRIM: usize = 2;
@@ -97,6 +91,7 @@ struct TrayState {
     shelved: Vec<ShelvedWin>,
     overlay_hwnd: isize,
     shelf_hwnd: isize,
+    minimized_to_tray: bool,
 }
 
 impl TrayState {
@@ -115,6 +110,7 @@ impl TrayState {
             shelved: Vec::new(),
             overlay_hwnd: 0,
             shelf_hwnd: 0,
+            minimized_to_tray: false,
         }
     }
 }
@@ -141,7 +137,7 @@ fn launch_or_activate_launcher(cfg: &OmniConfig) {
         let cls = to_wide("OmniLauncherCls");
         let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
         if !existing.is_null() {
-            ShowWindow(existing, SW_SHOW);
+            ShowWindow(existing, 4); // SW_SHOW = 4
             SetForegroundWindow(existing);
             PostMessageW(existing, WM_APP + 3, 0, 0);
             return;
@@ -198,7 +194,7 @@ unsafe fn toggle_roll(hwnd: isize) {
         if let Some(st) = cell.borrow_mut().as_mut() {
             if let Some(orig) = st.rolled_map.remove(&hwnd) {
                 SetWindowPos(
-                    h,
+                    hwnd as HWND,
                     std::ptr::null_mut(),
                     0,
                     0,
@@ -209,7 +205,7 @@ unsafe fn toggle_roll(hwnd: isize) {
             } else {
                 st.rolled_map.insert(hwnd, cur_h);
                 SetWindowPos(
-                    h,
+                    hwnd as HWND,
                     std::ptr::null_mut(),
                     0,
                     0,
@@ -317,7 +313,27 @@ unsafe fn shelve_madotate(hwnd: isize) {
             }
         }
     });
-    update_shelf_window();
+    unsafe { update_shelf_window(); }
+}
+
+unsafe fn toggle_tray(hwnd: isize) {
+    let target = GetForegroundWindow() as isize;
+    if target == 0 || target == hwnd {
+        return;
+    }
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            if st.minimized_to_tray {
+                ShowWindow(target as HWND, 9); // SW_RESTORE = 9
+                st.minimized_to_tray = false;
+                st.shelf_hwnd = 0;
+            } else {
+                ShowWindow(target as HWND, 6); // SW_MINIMIZE = 6
+                st.minimized_to_tray = true;
+                st.shelf_hwnd = 0;
+            }
+        }
+    });
 }
 
 unsafe fn update_shelf_window() {
@@ -336,7 +352,6 @@ unsafe fn update_shelf_window() {
         let Some(st) = borrow.as_mut() else {
             return 0usize;
         };
-        // Prune destroyed windows and unregister their DWM thumbnails
         st.shelved.retain(|item| {
             if IsWindow(item.hwnd as HWND) == 0 {
                 if item.thumb != 0 {
@@ -360,7 +375,7 @@ unsafe fn update_shelf_window() {
             card_h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG,
         );
-        ShowWindow(sh, SW_SHOW);
+        ShowWindow(sh, 5); // SW_SHOW = 5
 
         for (i, item) in st.shelved.iter().enumerate() {
             if item.thumb != 0 {
@@ -389,7 +404,7 @@ unsafe fn update_shelf_window() {
     });
 
     if count == 0 {
-        ShowWindow(sh, SW_HIDE);
+        ShowWindow(sh, 4); // SW_HIDE = 4
     } else {
         InvalidateRect(sh, std::ptr::null(), 1);
     }
@@ -424,12 +439,12 @@ unsafe fn flip_workspace(delta: i32) {
                 }
                 let ws = *st.ws_map.entry(h).or_insert(prev);
                 if ws == prev {
-                    ShowWindow(h as HWND, SW_HIDE);
+                    ShowWindow(h as HWND, 6); // SW_MINIMIZE
                 }
             }
             for (&h, &ws) in st.ws_map.iter() {
                 if ws == next && IsWindow(h as HWND) != 0 {
-                    ShowWindow(h as HWND, SW_SHOW);
+                    ShowWindow(h as HWND, 9); // SW_SHOW
                 }
             }
         }
@@ -448,62 +463,34 @@ unsafe extern "system" fn overlay_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            let bg = CreateSolidBrush(0x00261814);
-            FillRect(hdc, &rc, bg);
-            DeleteObject(bg as _);
-            let pen = CreatePen(PS_SOLID, 1, 0x00FF6C5B);
-            let old_p = SelectObject(hdc, pen as _);
-            let old_b = SelectObject(hdc, CreateSolidBrush(0x002E1E17) as _);
-            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-            DeleteObject(SelectObject(hdc, old_b) as _);
-            SelectObject(hdc, old_p);
-            DeleteObject(pen as _);
 
-            let font_name = to_wide("Segoe UI");
-            let hf = CreateFontW(
-                -dpi_scale(hwnd, 11),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                font_name.as_ptr(),
-            );
-            let old_f = SelectObject(hdc, hf as _);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, 0x00FFEECC);
-            let cell_w = dpi_scale(hwnd, 36);
-            for (i, lbl) in ["Pin", "Roll", "3D", "Glass", "XRay"].iter().enumerate() {
+
+            let cell_w = dpi_scale(hwnd, 30);
+            for (i, lbl) in ["Pin", "Roll", "3D", "Glass", "XRay", "Tray"]
+                .iter()
+                .enumerate()
+            {
                 let mut cell = RECT {
                     left: (i as i32) * cell_w,
                     top: 0,
                     right: ((i as i32) + 1) * cell_w,
                     bottom: rc.bottom,
                 };
-                let w = to_wide(lbl);
+                let w_label = to_wide(lbl);
                 DrawTextW(
                     hdc,
-                    w.as_ptr(),
-                    (w.len() - 1) as i32,
+                    w_label.as_ptr(),
+                    (w_label.len() - 1) as i32,
                     &mut cell,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
-            SelectObject(hdc, old_f);
-            DeleteObject(hf as _);
             EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONDOWN => {
             let x = (lp as i16) as i32;
-            let cell_w = dpi_scale(hwnd, 36).max(1);
+            let cell_w = dpi_scale(hwnd, 30).max(1);
             let target = TRAY_STATE.with(|c| c.borrow().as_ref().map(|s| s.target_hwnd).unwrap_or(0));
             if target != 0 {
                 match x / cell_w {
@@ -511,7 +498,9 @@ unsafe extern "system" fn overlay_proc(
                     1 => toggle_roll(target),
                     2 => shelve_madotate(target),
                     3 => cycle_glass(target),
-                    _ => toggle_xray(target),
+                    4 => toggle_xray(target),
+                    5 => toggle_tray(target),
+                    _ => {}
                 }
             }
             0
@@ -615,10 +604,10 @@ unsafe extern "system" fn shelf_proc(
                         h,
                         SWP_NOZORDER,
                     );
-                    ShowWindow(target, SW_RESTORE);
+                    ShowWindow(target, 9); // SW_RESTORE
                     SetForegroundWindow(target);
                 }
-                update_shelf_window();
+                unsafe { update_shelf_window(); }
             }
             0
         }
@@ -698,7 +687,7 @@ unsafe extern "system" fn tray_proc(
                 }
 
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                add(ID_OVERLAY, "Toggle Titlebar Pin/Roll/3D/XRay Bar");
+                add(ID_OVERLAY, "Toggle Titlebar Pin/Roll/3D/XRay/Tray Bar");
                 add(ID_EDGEFLIP, "Toggle EdgeFlip Workspaces");
                 add(ID_AWAKE, "Toggle Keep-Awake");
                 add(ID_PANIC, "Boss / Panic Key (Ctrl+Alt+P)");
@@ -738,9 +727,6 @@ unsafe extern "system" fn tray_proc(
                     .unwrap_or_else(OmniConfig::load)
             });
             match wp as i32 {
-                HK_PANIC => {
-                    let _ = trigger_panic_action(&cfg, hwnd as isize);
-                }
                 HK_PIN => {
                     let fg = GetForegroundWindow();
                     if !fg.is_null() {
@@ -753,14 +739,12 @@ unsafe extern "system" fn tray_proc(
                         toggle_roll(fg as isize);
                     }
                 }
-                HK_SEARCH => {
-                    let fresh_cfg = OmniConfig::load();
-                    launch_or_activate_launcher(&fresh_cfg);
+                HK_TRAY => {
+                    let fg = GetForegroundWindow();
+                    if !fg.is_null() {
+                        toggle_tray(fg as isize);
+                    }
                 }
-                HK_TASKMGR => spawn_tool_if_enabled(cfg.features.taskmgr, "omnishell-taskmgr"),
-                HK_FILES => spawn_tool_if_enabled(cfg.features.files, "omnishell-files"),
-                HK_WINMGR => spawn_tool_if_enabled(cfg.features.winmgr, "omnishell-winmgr"),
-                HK_RADIAL => spawn_tool_if_enabled(cfg.features.radial, "omnishell-radial"),
                 _ => {}
             }
             0
@@ -800,7 +784,7 @@ unsafe extern "system" fn tray_proc(
                         }
                     }) as HWND;
                     if !ov.is_null() {
-                        ShowWindow(ov, SW_HIDE);
+                        ShowWindow(ov, 4); // SW_HIDE
                     }
                 }
                 ID_EDGEFLIP => {
@@ -811,11 +795,11 @@ unsafe extern "system" fn tray_proc(
                     });
                 }
                 ID_AWAKE => {
-                    let aw = TRAY_STATE.with(|cell| {
-                        let mut borrow = cell.borrow_mut();
-                        let st = borrow.as_mut().unwrap();
-                        st.awake_enabled = !st.awake_enabled;
-                        st.awake_enabled
+                    let aw = TRAY_STATE.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|s| s.awake_enabled)
+                            .unwrap_or(false)
                     });
                     let flags = if aw {
                         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
@@ -877,7 +861,7 @@ unsafe extern "system" fn tray_proc(
                                 SWP_NOACTIVATE | SWP_SHOWWINDOW_FLAG,
                             );
                         } else {
-                            ShowWindow(ov, SW_HIDE);
+                            ShowWindow(ov, 4); // SW_HIDE
                         }
                     }
                 }
@@ -1042,14 +1026,9 @@ fn main() {
             *cell.borrow_mut() = Some(st);
         });
 
-        RegisterHotKey(hwnd, HK_PANIC, MOD_CONTROL | MOD_ALT, 0x50);
         RegisterHotKey(hwnd, HK_PIN, MOD_CONTROL | MOD_ALT, 0x54);
         RegisterHotKey(hwnd, HK_ROLL, MOD_CONTROL | MOD_ALT, 0x52);
-        RegisterHotKey(hwnd, HK_SEARCH, MOD_ALT | MOD_NOREPEAT, 0x20);
-        RegisterHotKey(hwnd, HK_TASKMGR, MOD_CONTROL | MOD_ALT, 0x4D);
-        RegisterHotKey(hwnd, HK_FILES, MOD_CONTROL | MOD_ALT, 0x45);
-        RegisterHotKey(hwnd, HK_WINMGR, MOD_CONTROL | MOD_ALT, 0x57);
-        RegisterHotKey(hwnd, HK_RADIAL, MOD_CONTROL | MOD_NOREPEAT, 0x20);
+        RegisterHotKey(hwnd, HK_TRAY, MOD_CONTROL | MOD_ALT, 0x59);
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -1075,9 +1054,7 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        for id in [
-            HK_PANIC, HK_PIN, HK_ROLL, HK_SEARCH, HK_TASKMGR, HK_FILES, HK_WINMGR, HK_RADIAL,
-        ] {
+        for id in [HK_PIN, HK_ROLL, HK_TRAY] {
             UnregisterHotKey(hwnd, id);
         }
         Shell_NotifyIconW(NIM_DELETE, &mut nid);

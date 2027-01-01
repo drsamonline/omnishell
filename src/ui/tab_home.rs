@@ -20,27 +20,22 @@ pub fn ui(
     ui.columns(2, |cols| {
         app_card(
             &mut cols[0], "Quick Search Popup", "Ctrl+Alt+Space · Instant math, HotWords, file search.",
-            None, "omnishell-search.exe", ActiveTab::Launcher, tab, status, theme,
         );
         cols[0].add_space(6.0);
         app_card(
             &mut cols[0], "Files & Disk Map", "Ctrl+Alt+E · 1/2/4-pane explorer, X-Find, ZIP, Folder Icons.",
-            Some(&mut config.features.files), "omnishell-files.exe", ActiveTab::Files, tab, status, theme,
         );
         cols[0].add_space(6.0);
         app_card(
             &mut cols[0], "Task Manager & WinTools", "Ctrl+Alt+M · Processes, RAM trim, Drives, Notepad, Calc, Ping.",
-            Some(&mut config.features.taskmgr), "omnishell-taskmgr.exe", ActiveTab::System, tab, status, theme,
         );
 
         app_card(
             &mut cols[1], "Windows & Workspaces", "Ctrl+Alt+W · Pin, Roll, Glass, Force-Resize, 4 Workspaces.",
-            Some(&mut config.features.winmgr), "omnishell-winmgr.exe", ActiveTab::Windows, tab, status, theme,
         );
         cols[1].add_space(6.0);
         app_card(
             &mut cols[1], "Display, Keep-Awake & Media", "Night Light Kelvin, Sleep guard, Snap/Burst, PhotoView, Audio.",
-            Some(&mut config.features.display), "omnishell-tools.exe", ActiveTab::Display, tab, status, theme,
         );
         cols[1].add_space(6.0);
 
