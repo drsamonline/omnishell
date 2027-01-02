@@ -48,6 +48,8 @@ cargo build --release
 
 `scripts/build-dist.ps1` builds all 18 binaries and runs the tests.
 
+**Tests:** 67 passed — `cargo test`, run in CI.
+
 ## Docs
 
 | File | Contents |
