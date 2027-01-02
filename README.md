@@ -6,6 +6,9 @@
 </p>
 <!-- visual:end -->
 
+**Page:** https://drsamonline.github.io/omnishell/
+
+
 [![licence](https://img.shields.io/badge/licence-MIT-blue)](LICENSE) [![rust](https://img.shields.io/badge/rust-2021-orange)](Cargo.toml) [![platform](https://img.shields.io/badge/platform-windows%2010%20%2F%2011-lightgrey)](#build) [![crates](https://img.shields.io/badge/workspace-20%20crates-informational)](#tools) [![tests](https://img.shields.io/badge/tests-60%20passing-brightgreen)](#build)
 
 A pure-Win32 Rust workspace for window management, system tools and display

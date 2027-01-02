@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>omnishell — one hub window over 18 small Windows tools</title>
+<meta name="description" content="A pure-Win32 Rust workspace: a card-based control hub with display, window management, files, task manager, launcher, tray and a panic key, each in its own crate.">
+<meta name="theme-color" content="#f4f3f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0b12" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<style>
+:root{--paper:#f4f3f8;--ink:#131219;--muted:#55536b;--accent:#5b21b6;--line:#dad8e6;}
+[data-theme="dark"]{--paper:#0c0b12;--ink:#eae8f4;--muted:#9a97b0;--accent:#c4b5fd;--line:#221f30;}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){--paper:#0c0b12;--ink:#eae8f4;--muted:#9a97b0;--accent:#c4b5fd;--line:#221f30;}
+}
+
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);
+  font:16px/1.6 var(--body,ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif)}
+a{color:var(--accent)}
+img{max-width:100%;height:auto}
+.wrap{max-width:960px;margin:0 auto;padding:0 20px}
+.skip{position:absolute;left:-999px;top:0;background:var(--ink);color:var(--paper);padding:8px 12px}
+.skip:focus{left:8px;z-index:9}
+.top{display:flex;justify-content:space-between;align-items:center;padding:14px 0;border-bottom:1px solid var(--line)}
+.top a{text-decoration:none}
+.toggle{font:inherit;font-size:13px;background:transparent;color:var(--ink);border:1px solid var(--line);
+  border-radius:999px;padding:5px 12px;cursor:pointer}
+.toggle:hover{border-color:var(--ink)}
+footer.foot{border-top:1px solid var(--line);margin-top:40px;padding:22px 0 40px;color:var(--muted);font-size:13px}
+
+
+.hero{padding:52px 0 18px}
+h1{font-size:clamp(2rem,5vw,3rem);margin:0 0 12px;letter-spacing:-.02em}
+.lede{color:var(--muted);max-width:36rem;margin:0 0 24px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(10.5rem,1fr));gap:12px}
+.card{border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.card b{display:block;font-size:.95rem;margin-bottom:2px}
+.card span{color:var(--muted);font-size:13px}
+h2{font-size:1.2rem;margin:40px 0 10px}
+pre{background:var(--ink);color:var(--paper);padding:14px 16px;border-radius:10px;overflow:auto}
+
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap top">
+  <a href="#main"><strong>omnishell</strong></a>
+  <button class="toggle" id="themeBtn" type="button" aria-label="Switch colour theme">Dark</button>
+</div>
+<main id="main">
+<div class="wrap">
+<section class="hero">
+  <h1>One window. Eighteen small tools behind it.</h1>
+  <p class="lede">OmniShell is a pure-Win32 Rust workspace: a card-based hub that launches display control, window management, a file explorer, a task manager, a search index, a launcher, a radial menu and a panic key — each its own crate, no runtime to install.</p>
+  <div class="cards">
+    <div class="card"><b>Display</b><span>brightness, colour temperature</span></div>
+    <div class="card"><b>Window manager</b><span>pin, roll up, resize</span></div>
+    <div class="card"><b>Workspaces</b><span>virtual desktops, window sets</span></div>
+    <div class="card"><b>Files</b><span>tree, 1/2/4 panes</span></div>
+    <div class="card"><b>Task manager</b><span>processes, resource use</span></div>
+    <div class="card"><b>Launcher</b><span>Alt+Space</span></div>
+    <div class="card"><b>Search</b><span>file and text index</span></div>
+    <div class="card"><b>Panic key</b><span>hide everything at once</span></div>
+  </div>
+</section>
+
+<h2>Build it</h2>
+<pre><code>cargo check --workspace
+cargo test --workspace
+cargo build --release</code></pre>
+<p><a href="https://github.com/drsamonline/omnishell">Source on GitHub</a> ·
+<a href="https://github.com/drsamonline/omnishell/releases">Releases</a> · <a href="docs/SPEC.md">Spec</a></p>
+</div>
+</main>
+<!-- support:block:start -->
+<style>
+  /* the card carries its own palette: on a dark page --paper-2 does not exist, so the
+     light fallback applied under the page's light text and the links vanished */
+  .support{--s-ink:#14110e;--s-paper:#f7f2e9;--s-card:#fffdf8;color:var(--s-ink);
+           --s-muted:var(--muted,#6b6157);--s-line:var(--line,#e2d8c8);--s-accent:var(--accent,#2f6f8f);
+           font-family:var(--sans,ui-sans-serif,-apple-system,"Segoe UI",sans-serif);
+           color:var(--s-ink);padding:2.6rem 0 1rem;border-top:1px solid var(--s-line)}
+  .support-head{display:flex;gap:1rem;align-items:flex-start;margin:0 0 1.4rem}
+  .support-portrait{width:72px;height:72px;flex:0 0 72px;border-radius:50%;object-fit:cover;
+                    border:1px solid var(--s-line);background:var(--s-card)}
+  .support h2{font-size:1.15rem;letter-spacing:.08em;text-transform:uppercase;margin:0 0 .5rem;color:var(--s-muted)}
+  .support .support-lede{margin:0;max-width:44rem;color:var(--s-muted);font-size:.95rem}
+  .support-grid{display:grid;gap:.9rem;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));align-items:stretch}
+  .support-card{background:var(--s-card);border:1px solid var(--s-line);border-radius:.7rem;padding:.9rem 1rem;
+                display:flex;flex-direction:column;gap:.35rem}
+  .support-card h3{margin:0;font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:var(--s-muted);font-weight:600}
+  .support-card p{margin:0;font-size:.92rem;line-height:1.5}
+  .support-card a{color:var(--s-accent);text-decoration:none;border-bottom:1px solid transparent;word-break:break-word}
+  .support-card a:hover,.support-card a:focus-visible{border-bottom-color:currentColor}
+  .support-id{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+  .support-id code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.95rem;
+                   background:transparent;border:1px dashed var(--s-line);border-radius:.35rem;padding:.15rem .45rem}
+  .support-copy{font:inherit;font-size:.75rem;letter-spacing:.06em;text-transform:uppercase;
+                background:transparent;color:var(--s-muted);border:1px solid var(--s-line);
+                border-radius:.35rem;padding:.2rem .5rem;cursor:pointer}
+  .support-copy:hover,.support-copy:focus-visible{color:var(--s-ink);border-color:var(--s-ink)}
+  .support-qr{display:flex;gap:.9rem;align-items:center;flex-wrap:wrap;margin-top:.2rem}
+  .support-qr img{width:132px;height:132px;display:block;background:#fff;padding:.35rem;
+                  border:1px solid var(--s-line);border-radius:.4rem;image-rendering:pixelated}
+  .support-qr small{display:block;color:var(--s-muted);font-size:.8rem;max-width:11rem;line-height:1.4}
+  .support-foot{margin:1.2rem 0 0;font-size:.8rem;color:var(--s-muted)}
+
+/* ---- a11y: the support panel is always light paper ------------------------
+   Its copy button carried a grey that reads 2.57:1 on #fffdf8. */
+.support .support-copy{color:#4a4238!important}
+</style>
+<div class="wrap">
+<section class="support" id="support" aria-labelledby="support-h" data-support>
+  <div class="support-head">
+    <img class="support-portrait" src="assets/support-portrait.jpg" width="72" height="72"
+         alt="Dr. Sohil Momin" loading="lazy" decoding="async">
+    <div>
+      <h2 id="support-h">Support this work</h2>
+      <p class="support-lede">Everything here is free, offline and accountless. If it earned its keep,
+        there are a few ways to say so — pick whichever is easiest where you are.</p>
+    </div>
+  </div>
+  <div class="support-grid">
+    <div class="support-card upi">
+      <h3>UPI (India)</h3>
+      <div class="support-id"><code id="vpa">drsohilboi@ybl</code>
+        <button class="support-copy" data-copy="drsohilboi@ybl">Copy</button></div>
+      <div class="support-qr">
+        <img src="assets/upi-qr.svg" alt="UPI QR for drsohilboi@ybl" width="132" height="132" loading="lazy">
+        <small>Open amount — pay what you like. The code works in any UPI app.</small>
+      </div>
+      <p><a href="upi://pay?pa=drsohilboi%40ybl&amp;pn=Dr.%20Sohil%20Momin&amp;cu=INR">Open in a UPI app</a></p>
+    </div>
+    <div class="support-card">
+      <h3>Elsewhere</h3>
+      <p><a href="https://ko-fi.com/matneo" target="_blank" rel="noopener noreferrer">Ko-fi</a></p>
+      <p><a href="https://paypal.me/drsohilmomin?locale.x=en_GB&amp;country.x=IN" target="_blank" rel="noopener noreferrer">PayPal</a></p>
+    </div>
+    <div class="support-card">
+      <h3>The books</h3>
+      <p><a href="https://www.amazon.com/stores/author/B08ZT331LY/allbooks?ccs_id=aed72b9f-71d9-41dc-adee-e9368a317acc" target="_blank" rel="noopener noreferrer">Amazon bookstore</a></p>
+    </div>
+    <div class="support-card">
+      <h3>Keep in touch</h3>
+      <p><a href="https://drsamonline.github.io/" target="_blank" rel="noopener noreferrer">All projects</a></p>
+      <p><a href="mailto:sohilmomin2000@gmail.com">sohilmomin2000@gmail.com</a></p>
+    </div>
+  </div>
+  <p class="support-foot">No feature here is behind a payment, and nothing is ever asked for on load.</p>
+</section>
+</div>
+<script>
+  document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", async () => {
+    const v = b.getAttribute("data-copy");
+    try { await navigator.clipboard.writeText(v); b.textContent = "Copied"; }
+    catch { const r = document.createRange(); r.selectNodeContents(document.getElementById("vpa"));
+            const s = getSelection(); s.removeAllRanges(); s.addRange(r); b.textContent = "Select"; }
+    setTimeout(() => b.textContent = "Copy", 1800);
+  }));
+</script>
+<!-- support:block:end -->
+<footer class="foot"><div class="wrap">
+  <p>omnishell — MIT — Dr Sohil Momin. <a href="https://github.com/drsamonline/omnishell">Source</a> ·
+  <a href="https://github.com/drsamonline/omnishell/releases">Releases</a> · <a href="https://drsamonline.github.io/">All projects</a></p>
+  <p>Built 2027-01-02.</p>
+</div></footer>
+<script>
+(function(){
+  var KEY = "omnishell.landing.theme";
+  var root = document.documentElement;
+  var saved = localStorage.getItem(KEY);
+  if (saved) root.setAttribute("data-theme", saved);
+  var btn = document.getElementById("themeBtn");
+  function label(){ btn.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark"; }
+  label();
+  btn.addEventListener("click", function(){
+    var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    localStorage.setItem(KEY, next);
+    label();
+  });
+})();
+</script>
+</body>
+</html>
